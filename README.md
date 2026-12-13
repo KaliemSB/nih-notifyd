@@ -75,6 +75,28 @@ rules = (
 A rule on `_COMPTON_SHADOW = 0` instead does not work reliably: the property is set just
 after the window appears, and picom only evaluates rules once it does.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/KaliemSB/nih-notifyd/main/install.sh | bash
+```
+
+This downloads the latest [release](https://github.com/KaliemSB/nih-notifyd/releases),
+checks its checksum and puts `nih-notifyd` and `nih-notifyctl` in `~/.local/bin`, with
+a commented `config.example.toml` in `~/.config/nih-notifyd`. It warns about a missing
+Vulkan loader, compositor or `PATH` entry, and about another notification daemon already
+running. Set `NIH_NOTIFYD_VERSION=v0.1.0` to pin a release or `NIH_NOTIFYD_INSTALL_DIR`
+to install elsewhere; pass `--uninstall` (`... | bash -s -- --uninstall`) to remove it.
+
+The prebuilt binary is x86_64 only and built on Arch Linux, so it needs glibc 2.44 or
+newer: Arch and other rolling distributions. Elsewhere, build from source.
+
+Start it before other applications, for example from your i3 config. Some, such as
+Discord, check what the notification daemon supports only once, when they start, and
+never send action buttons if it was not running yet.
+
+Emoji need an emoji font, such as `noto-fonts-emoji`; without one they draw as boxes.
+
 ## Build
 
 Needs the Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it for you)
