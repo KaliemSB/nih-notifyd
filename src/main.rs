@@ -96,7 +96,7 @@ fn window_options(cx: &App) -> Option<WindowOptions> {
 fn choose_font(cx: &App) -> SharedString {
     const SYSTEM: &str = ".SystemUIFont";
     const FALLBACKS: [&str; 6] =
-        ["Inter", "Geist", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"];
+        ["Geist", "Inter", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"];
 
     let text_system = cx.text_system();
     let installed = text_system.all_font_names();
