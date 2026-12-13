@@ -1,0 +1,640 @@
+//! The toast window: a stack of shadcn-styled toasts with hover-to-expand,
+//! auto-dismiss, a close button and action buttons.
+
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, BoxShadow, Context, DispatchPhase, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, TextRun, Window, canvas,
+    div, hsla, point, prelude::*, px, size, svg,
+};
+
+use crate::stack::{self, Geo, WIDTH};
+use crate::theme::Theme;
+
+const ANIMATION: Duration = Duration::from_millis(500);
+const RADIUS: f32 = 18.;
+const PADDING: f32 = 16.;
+const CONTENT_GAP: f32 = 12.;
+const LINE_HEIGHT: f32 = 20.;
+const TEXT_SIZE: f32 = 14.;
+const BUTTON_TEXT_SIZE: f32 = 13.;
+const BUTTON_HEIGHT: f32 = 28.;
+const BUTTON_PADDING_X: f32 = 10.;
+const DESCRIPTION_MAX_LINES: usize = 4;
+
+#[derive(Clone)]
+pub struct ToastAction {
+    /// Identifier reported back when the action is invoked.
+    pub key: SharedString,
+    pub label: SharedString,
+}
+
+#[derive(Clone)]
+pub struct ToastSpec {
+    pub title: SharedString,
+    pub description: Option<SharedString>,
+    pub actions: Vec<ToastAction>,
+    /// `None` keeps the toast until it is closed.
+    pub timeout: Option<Duration>,
+}
+
+/// Transparent margin around the stack, giving the drop shadow room to draw.
+pub const MARGIN_X: f32 = 16.;
+pub const MARGIN_TOP: f32 = 8.;
+pub const MARGIN_BOTTOM: f32 = 28.;
+
+/// How far a toast must be dragged before releasing it dismisses it.
+const SWIPE_THRESHOLD: f32 = 40.;
+/// Pointer travel before a press turns into a swipe and its axis is locked.
+const SWIPE_SLOP: f32 = 4.;
+/// How much a toast follows the pointer in a direction it cannot be dismissed in.
+const SWIPE_RESISTANCE: f32 = 0.15;
+
+/// Directions a toast can be swiped away in: toward the nearest screen edges.
+#[derive(Clone, Copy, PartialEq)]
+enum Exit {
+    Up,
+    Right,
+}
+
+/// A toast being dragged with the pointer.
+struct Swipe {
+    id: u64,
+    start: Point<Pixels>,
+    /// Locked once the pointer has moved past `SWIPE_SLOP`.
+    horizontal: Option<bool>,
+    dx: f32,
+    dy: f32,
+}
+
+impl Swipe {
+    /// The direction this swipe dismisses in, once dragged far enough.
+    fn exit(&self) -> Option<Exit> {
+        if self.dx >= SWIPE_THRESHOLD {
+            Some(Exit::Right)
+        } else if self.dy <= -SWIPE_THRESHOLD {
+            Some(Exit::Up)
+        } else {
+            None
+        }
+    }
+}
+
+struct Toast {
+    id: u64,
+    spec: ToastSpec,
+    /// Natural height, with all content visible.
+    height: f32,
+    /// Width of each action button, measured once.
+    action_widths: Vec<f32>,
+    from: Geo,
+    to: Geo,
+    started: Instant,
+    closing: bool,
+    /// Time left before auto-dismiss while the countdown is paused.
+    remaining: Option<Duration>,
+    /// Set while the countdown is running.
+    deadline: Option<Instant>,
+    /// Invalidates countdown tasks started before a pause.
+    timer_generation: u64,
+}
+
+impl Toast {
+    fn progress(&self, now: Instant) -> f32 {
+        now.duration_since(self.started).as_secs_f32() / ANIMATION.as_secs_f32()
+    }
+
+    fn animating(&self, now: Instant) -> bool {
+        self.from != self.to && self.progress(now) < 1.
+    }
+
+    fn current(&self, now: Instant) -> Geo {
+        self.from.lerp(self.to, stack::ease(self.progress(now)))
+    }
+
+    fn retarget(&mut self, to: Geo, now: Instant) {
+        if self.to != to {
+            self.animate(self.current(now), to, now);
+        }
+    }
+
+    fn animate(&mut self, from: Geo, to: Geo, now: Instant) {
+        self.from = from;
+        self.to = to;
+        self.started = now;
+    }
+}
+
+pub struct Toaster {
+    /// Newest first.
+    toasts: Vec<Toast>,
+    expanded: bool,
+    next_id: u64,
+    theme: Theme,
+    swipe: Option<Swipe>,
+    window_height: f32,
+    /// Quit the app once the last toast is gone. Only for the demo.
+    pub quit_when_empty: bool,
+}
+
+impl Toaster {
+    pub fn new(theme: Theme, window_height: f32) -> Self {
+        Self {
+            toasts: Vec::new(),
+            expanded: false,
+            next_id: 1,
+            theme,
+            swipe: None,
+            window_height,
+            quit_when_empty: false,
+        }
+    }
+
+    pub fn add(&mut self, spec: ToastSpec, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let action_widths: Vec<f32> = spec
+            .actions
+            .iter()
+            .map(|action| {
+                let (_, width) =
+                    measure(window, &action.label, BUTTON_TEXT_SIZE, FontWeight::MEDIUM, None, None);
+                width.ceil() + 2. * BUTTON_PADDING_X + 2.
+            })
+            .collect();
+        let height = natural_height(&spec, &action_widths, window);
+
+        // Slide in from above the stack.
+        let entering =
+            Geo { x: 0., y: -height, w: WIDTH, h: height, opacity: 0., content_opacity: 1. };
+        self.toasts.insert(
+            0,
+            Toast {
+                id,
+                remaining: spec.timeout,
+                spec,
+                height,
+                action_widths,
+                from: entering,
+                to: entering,
+                started: Instant::now(),
+                closing: false,
+                deadline: None,
+                timer_generation: 0,
+            },
+        );
+        self.relayout();
+        if !self.expanded {
+            self.start_countdown(id, cx);
+        }
+        cx.notify();
+        id
+    }
+
+    pub fn close(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.dismiss(id, Exit::Up, (0., 0.), cx);
+    }
+
+    /// Animate a toast out toward `exit`, starting `offset` away from where it rests.
+    fn dismiss(&mut self, id: u64, exit: Exit, offset: (f32, f32), cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id && !t.closing) else {
+            return;
+        };
+        let current = toast.current(now);
+        let from = Geo { x: current.x + offset.0, y: current.y + offset.1, ..current };
+        let to = match exit {
+            Exit::Up => Geo { y: from.y - from.h * 0.5, ..from },
+            Exit::Right => Geo { x: from.x + from.w * 0.5, ..from },
+        };
+        toast.closing = true;
+        toast.deadline = None;
+        toast.remaining = None;
+        toast.timer_generation += 1;
+        toast.animate(from, Geo { opacity: 0., content_opacity: 0., ..to }, now);
+        self.relayout();
+        cx.notify();
+    }
+
+    fn start_swipe(&mut self, id: u64, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.toasts.iter().any(|t| t.id == id && !t.closing) {
+            self.swipe = Some(Swipe { id, start: position, horizontal: None, dx: 0., dy: 0. });
+            cx.notify();
+        }
+    }
+
+    fn move_swipe(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(swipe) = &mut self.swipe else {
+            return;
+        };
+        let dx = f32::from(position.x - swipe.start.x);
+        let dy = f32::from(position.y - swipe.start.y);
+        if swipe.horizontal.is_none() && dx.abs().max(dy.abs()) > SWIPE_SLOP {
+            swipe.horizontal = Some(dx.abs() > dy.abs());
+        }
+        // Follow the pointer toward an edge the toast can leave by; resist the other way.
+        (swipe.dx, swipe.dy) = match swipe.horizontal {
+            Some(true) => (if dx > 0. { dx } else { dx * SWIPE_RESISTANCE }, 0.),
+            Some(false) => (0., if dy < 0. { dy } else { dy * SWIPE_RESISTANCE }),
+            None => (0., 0.),
+        };
+        cx.notify();
+    }
+
+    fn end_swipe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(swipe) = self.swipe.take() else {
+            return;
+        };
+        let offset = (swipe.dx, swipe.dy);
+        if let Some(exit) = swipe.exit() {
+            self.dismiss(swipe.id, exit, offset, cx);
+        } else if let Some(toast) = self.toasts.iter_mut().find(|t| t.id == swipe.id) {
+            // Not far enough: settle back into place.
+            let now = Instant::now();
+            let current = toast.current(now);
+            let from = Geo { x: current.x + offset.0, y: current.y + offset.1, ..current };
+            toast.animate(from, toast.to, now);
+        }
+
+        // Collapsing was held off during the swipe; catch up if the pointer ended elsewhere.
+        let pointer = window.mouse_position();
+        let (x, y) = (f32::from(pointer.x) - MARGIN_X, f32::from(pointer.y) - MARGIN_TOP);
+        let over_stack = window.is_window_hovered()
+            && (0. ..WIDTH).contains(&x)
+            && (0. ..self.stack_bottom()).contains(&y);
+        if !over_stack {
+            self.set_expanded(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn invoke(&mut self, id: u64, key: &str, cx: &mut Context<Self>) {
+        // Becomes the D-Bus `ActionInvoked` signal once the notification server exists.
+        println!("action invoked: toast={id} key={key}");
+        self.close(id, cx);
+    }
+
+    fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        // The pointer may leave the stack mid-swipe; `end_swipe` settles the state afterwards.
+        if self.expanded == expanded || (!expanded && self.swipe.is_some()) {
+            return;
+        }
+        self.expanded = expanded;
+        self.relayout();
+
+        // Hovering the stack pauses every countdown; leaving resumes them.
+        let now = Instant::now();
+        let ids: Vec<u64> = self.toasts.iter().map(|t| t.id).collect();
+        for id in ids {
+            if expanded {
+                let toast = self.toasts.iter_mut().find(|t| t.id == id).unwrap();
+                if let Some(deadline) = toast.deadline.take() {
+                    toast.remaining = Some(deadline.saturating_duration_since(now));
+                    toast.timer_generation += 1;
+                }
+            } else {
+                self.start_countdown(id, cx);
+            }
+        }
+    }
+
+    fn start_countdown(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id && !t.closing) else {
+            return;
+        };
+        let Some(remaining) = toast.remaining else {
+            return;
+        };
+        toast.timer_generation += 1;
+        toast.deadline = Some(Instant::now() + remaining);
+        let generation = toast.timer_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(remaining).await;
+            this.update(cx, |this, cx| {
+                let still_due =
+                    this.toasts.iter().any(|t| t.id == id && t.timer_generation == generation);
+                if still_due {
+                    this.close(id, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Recompute where every toast that is not on its way out should be.
+    fn relayout(&mut self) {
+        let now = Instant::now();
+        let heights: Vec<f32> =
+            self.toasts.iter().filter(|t| !t.closing).map(|t| t.height).collect();
+        let targets = stack::layout(&heights, self.expanded);
+        for (toast, target) in self.toasts.iter_mut().filter(|t| !t.closing).zip(targets) {
+            toast.retarget(target, now);
+        }
+    }
+
+    /// Bottom edge of the resting stack: the area that counts as hovering it.
+    fn stack_bottom(&self) -> f32 {
+        self.toasts
+            .iter()
+            .filter(|t| !t.closing && t.to.opacity > 0.)
+            .map(|t| t.to.bottom())
+            .fold(0., f32::max)
+    }
+
+    /// Height the window needs so no toast is clipped, now or later in its animation.
+    fn needed_height(&self, now: Instant) -> f32 {
+        let bottom = self
+            .toasts
+            .iter()
+            .map(|t| {
+                let resting = if t.to.opacity > 0. { t.to.bottom() } else { 0. };
+                if t.animating(now) { resting.max(t.from.bottom()) } else { resting }
+            })
+            .fold(0., f32::max);
+        (MARGIN_TOP + bottom + MARGIN_BOTTOM).ceil().max(1.)
+    }
+
+    fn render_toast(&self, toast: &Toast, now: Instant, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let mut geo = toast.current(now);
+        if let Some(swipe) = self.swipe.as_ref().filter(|swipe| swipe.id == toast.id) {
+            geo.x += swipe.dx;
+            geo.y += swipe.dy;
+        }
+        let scale = geo.w / WIDTH;
+        let id = toast.id;
+        // Toasts tucked behind the front one must not swallow clicks.
+        let interactive = !toast.closing && geo.content_opacity > 0.5;
+        let (button_hover, ghost_hover) = (theme.button_hover, theme.ghost_hover);
+
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .child(toast.spec.title.clone()),
+            )
+            .children(toast.spec.description.clone().map(|description| {
+                div()
+                    .text_color(theme.muted_foreground)
+                    .line_clamp(DESCRIPTION_MAX_LINES)
+                    .child(description)
+            }));
+
+        let actions = toast.spec.actions.iter().zip(&toast.action_widths).map(|(action, &width)| {
+            let key = action.key.clone();
+            div()
+                .id(SharedString::from(format!("action-{id}-{key}")))
+                .flex_none()
+                .w(px(width))
+                .h(px(BUTTON_HEIGHT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.button_border)
+                .bg(theme.button_bg)
+                .text_size(px(BUTTON_TEXT_SIZE))
+                .font_weight(FontWeight::MEDIUM)
+                .child(action.label.clone())
+                .when(interactive, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|style| style.bg(button_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| this.invoke(id, &key, cx)))
+                })
+        });
+
+        let close = div()
+            .id(("close", id))
+            .flex_none()
+            .size(px(BUTTON_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .child(svg().path("icons/x.svg").size_4().text_color(theme.muted_foreground))
+            .when(interactive, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(ghost_hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| this.close(id, cx)))
+            });
+
+        div()
+            .absolute()
+            .left(px(geo.x))
+            .top(px(geo.y))
+            .w(px(geo.w))
+            .h(px(geo.h))
+            .rounded(px(RADIUS * scale))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .overflow_hidden()
+            .opacity(geo.opacity)
+            .shadow(shadow_lg())
+            .when(interactive, |toast| {
+                toast.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.start_swipe(id, event.position, cx);
+                    }),
+                )
+            })
+            .child(
+                // Laid out at the natural size so text never reflows while the box animates.
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(WIDTH - 2.))
+                    .h(px(toast.height - 2.))
+                    .flex()
+                    .items_center()
+                    .gap(px(CONTENT_GAP))
+                    .p(px(PADDING - 1.))
+                    .opacity(geo.content_opacity)
+                    .text_size(px(TEXT_SIZE))
+                    .line_height(px(LINE_HEIGHT))
+                    .text_color(theme.popover_foreground)
+                    .child(text)
+                    .children(actions)
+                    .child(close),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for Toaster {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let had_toasts = !self.toasts.is_empty();
+        self.toasts.retain(|t| !(t.closing && !t.animating(now)));
+        if had_toasts && self.toasts.is_empty() && self.quit_when_empty {
+            cx.quit();
+        }
+
+        let height = self.needed_height(now);
+        if height != self.window_height {
+            self.window_height = height;
+            window.resize(size(px(WIDTH + 2. * MARGIN_X), px(height)));
+        }
+        if self.toasts.iter().any(|t| t.animating(now)) {
+            window.request_animation_frame();
+        }
+
+        // Oldest first, so the newest toast paints on top.
+        let toasts: Vec<_> =
+            self.toasts.iter().rev().map(|toast| self.render_toast(toast, now, cx)).collect();
+
+        // Window-wide pointer tracking. A swipe has to keep following the pointer after it
+        // leaves the toast, and the hover listener below misses the pointer leaving the window
+        // whenever GPUI's own hover state for the stack is already stale.
+        let this = cx.entity();
+        let pointer_watcher = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event({
+                    let this = this.clone();
+                    move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            this.update(cx, |this, cx| this.move_swipe(event.position, cx));
+                        }
+                    }
+                });
+                window.on_mouse_event({
+                    let this = this.clone();
+                    move |_: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            this.update(cx, |this, cx| this.end_swipe(window, cx));
+                        }
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        this.update(cx, |this, cx| {
+                            if this.expanded {
+                                this.set_expanded(false, cx);
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
+
+        div().size_full().child(pointer_watcher).child(
+            div()
+                .id("stack")
+                .absolute()
+                .left(px(MARGIN_X))
+                .top(px(MARGIN_TOP))
+                .w(px(WIDTH))
+                .h(px(self.stack_bottom()))
+                // Expand on pointer movement rather than on the hover listener: right after
+                // the pointer leaves the window, GPUI still hit-tests against its last
+                // position inside it and reports the stack as hovered again.
+                .on_mouse_move(cx.listener(|this, _, _, cx| {
+                    if !this.expanded {
+                        this.set_expanded(true, cx);
+                        cx.notify();
+                    }
+                }))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if !*hovered && this.expanded {
+                        this.set_expanded(false, cx);
+                        cx.notify();
+                    }
+                }))
+                .children(toasts),
+        )
+    }
+}
+
+/// Tailwind's `shadow-lg`.
+fn shadow_lg() -> Vec<BoxShadow> {
+    let color = hsla(0., 0., 0., 0.1);
+    vec![
+        BoxShadow {
+            color,
+            offset: point(px(0.), px(10.)),
+            blur_radius: px(15.),
+            spread_radius: px(-3.),
+            inset: false,
+        },
+        BoxShadow {
+            color,
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(6.),
+            spread_radius: px(-4.),
+            inset: false,
+        },
+    ]
+}
+
+fn natural_height(spec: &ToastSpec, action_widths: &[f32], window: &Window) -> f32 {
+    let buttons: f32 = action_widths.iter().map(|width| width + CONTENT_GAP).sum::<f32>()
+        + BUTTON_HEIGHT
+        + CONTENT_GAP;
+    let text_width = WIDTH - 2. * PADDING - buttons;
+    let mut text_height = LINE_HEIGHT;
+    if let Some(description) = &spec.description {
+        let (lines, _) = measure(
+            window,
+            description,
+            TEXT_SIZE,
+            FontWeight::NORMAL,
+            Some(text_width),
+            Some(DESCRIPTION_MAX_LINES),
+        );
+        text_height += 4. + lines as f32 * LINE_HEIGHT;
+    }
+    2. * PADDING + text_height.max(BUTTON_HEIGHT)
+}
+
+/// Number of lines and widest unwrapped line of `text`.
+fn measure(
+    window: &Window,
+    text: &SharedString,
+    font_size: f32,
+    weight: FontWeight,
+    wrap_width: Option<f32>,
+    max_lines: Option<usize>,
+) -> (usize, f32) {
+    let mut font = window.text_style().font();
+    font.weight = weight;
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let Ok(lines) = window.text_system().shape_text(
+        text.clone(),
+        px(font_size),
+        &[run],
+        wrap_width.map(px),
+        max_lines,
+    ) else {
+        return (1, 0.);
+    };
+    let count: usize = lines.iter().map(|line| line.wrap_boundaries.len() + 1).sum();
+    let width = lines.iter().map(|line| f32::from(line.unwrapped_layout.width)).fold(0., f32::max);
+    (max_lines.map_or(count, |max| count.min(max)).max(1), width)
+}
