@@ -11,16 +11,17 @@ use gpui::{
     HighlightStyle, Hsla, ImageSource, InteractiveText, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage,
     SharedString, Size, StyledText, TextRun, Transformation, UnderlineStyle, Window, canvas, div,
-    font, hsla, img, percentage, point, prelude::*, px, relative, size, svg,
+    font, hsla, img, percentage, point, prelude::*, px, relative, size, svg, Rgba,
 };
 
 use smallvec::{SmallVec, smallvec};
 
 use crate::corner::Corner;
-use crate::dbus::{CloseReason, Event, Request};
+use crate::daemon::{CloseReason, Command, ToastEvent};
 use crate::input_region::InputRegion;
 use crate::markup::{Link, Style, StyleRun};
 use crate::notification::{Image, Kind, Notification};
+use crate::rules::Colors;
 use crate::stack::{self, Geo, WIDTH};
 use crate::theme::Theme;
 
@@ -66,6 +67,8 @@ struct ToastSpec {
     stack_tag: Option<(String, String)>,
     /// `None` keeps the toast until it is closed.
     timeout: Option<Duration>,
+    /// Colors a rule set for this toast, in place of the theme's.
+    colors: Colors,
 }
 
 impl From<Notification> for ToastSpec {
@@ -73,7 +76,7 @@ impl From<Notification> for ToastSpec {
         let image = notification.image.and_then(|image| match image {
             Image::File(path) => Some(ImageSource::from(path)),
             Image::Pixels { width, height, bgra } => {
-                let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
+                let buffer = image::RgbaImage::from_raw(width, height, bgra.to_vec())?;
                 let frames: SmallVec<[image::Frame; 1]> = smallvec![image::Frame::new(buffer)];
                 Some(ImageSource::Render(Arc::new(RenderImage::new(frames))))
             }
@@ -94,11 +97,37 @@ impl From<Notification> for ToastSpec {
             progress: notification.progress,
             stack_tag: notification.stack_tag,
             timeout: notification.timeout,
+            colors: notification.colors,
         }
     }
 }
 
 impl ToastSpec {
+    /// The theme as this toast is drawn with it: the configured one, with any colors a
+    /// rule set laid over it.
+    fn theme(&self, theme: &Theme) -> Theme {
+        let color = |rgba: [u8; 4]| -> Hsla {
+            let [r, g, b, a] = rgba.map(|channel| f32::from(channel) / 255.);
+            Rgba { r, g, b, a }.into()
+        };
+        let mut theme = *theme;
+        if let Some(background) = self.colors.background {
+            theme.popover = color(background);
+        }
+        if let Some(foreground) = self.colors.foreground {
+            theme.popover_foreground = color(foreground);
+            // Secondary text keeps its distance from the foreground it is derived from.
+            theme.muted_foreground = color(foreground).opacity(0.65);
+        }
+        if let Some(frame) = self.colors.frame {
+            theme.border = color(frame);
+        }
+        if let Some(highlight) = self.colors.highlight {
+            theme.primary = color(highlight);
+        }
+        theme
+    }
+
     /// Width taken by the image or status icon before the text, including the gap after it.
     fn leading_width(&self) -> f32 {
         if self.image.is_some() {
@@ -235,7 +264,22 @@ pub struct Toaster {
     /// Set up on the first frame, once the window exists.
     input_region: Option<InputRegion>,
     /// Closures and invoked actions, reported back to the notification's sender.
-    events: Sender<Event>,
+    events: Sender<Command>,
+}
+
+/// What the daemon asks of the toast window.
+pub enum ToastCommand {
+    /// Show a notification, or update the toast already showing it.
+    Add(Notification),
+    /// Close a toast; without a reason, nothing is reported back.
+    Dismiss { id: u32, reason: Option<CloseReason> },
+    /// Close the newest toast.
+    DismissFront,
+    DismissAll,
+    /// Invoke an action of a toast, the newest one unless an id is given.
+    Invoke { id: Option<u32>, key: String },
+    /// Take toasts off the screen without closing their notifications.
+    Withdraw(Vec<u32>),
 }
 
 impl Toaster {
@@ -243,7 +287,7 @@ impl Toaster {
         theme: Theme,
         font_family: SharedString,
         corner: Corner,
-        events: Sender<Event>,
+        events: Sender<Command>,
     ) -> Self {
         Self {
             toasts: Vec::new(),
@@ -258,13 +302,45 @@ impl Toaster {
         }
     }
 
-    pub fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
-        match request {
-            Request::Notify(notification) => self.add(notification, window, cx),
-            Request::Close(id) => {
-                self.dismiss(id, Exit::Edge, (0., 0.), CloseReason::Closed, cx);
+    pub fn handle(&mut self, command: ToastCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let user = Some(CloseReason::Dismissed);
+        match command {
+            ToastCommand::Add(notification) => self.add(notification, window, cx),
+            ToastCommand::Dismiss { id, reason } => self.dismiss(id, Exit::Edge, (0., 0.), reason, cx),
+            ToastCommand::DismissFront => {
+                if let Some(id) = self.front() {
+                    self.dismiss(id, Exit::Edge, (0., 0.), user, cx);
+                }
+            }
+            ToastCommand::DismissAll => {
+                for id in self.open_ids() {
+                    self.dismiss(id, Exit::Edge, (0., 0.), user, cx);
+                }
+            }
+            ToastCommand::Invoke { id, key } => {
+                if let Some(id) = id.or_else(|| self.front()) {
+                    self.invoke(id, &key, cx);
+                }
+            }
+            ToastCommand::Withdraw(ids) => {
+                for id in ids {
+                    self.dismiss(id, Exit::Edge, (0., 0.), None, cx);
+                }
             }
         }
+    }
+
+    /// The newest toast that is not on its way out.
+    fn front(&self) -> Option<u32> {
+        self.toasts.iter().find(|toast| !toast.closing).map(|toast| toast.id)
+    }
+
+    fn open_ids(&self) -> Vec<u32> {
+        self.toasts.iter().filter(|toast| !toast.closing).map(|toast| toast.id).collect()
+    }
+
+    fn report(&self, event: ToastEvent) {
+        self.events.try_send(Command::Toast(event)).ok();
     }
 
     /// Show a notification, or update the toast already showing one with the same id.
@@ -303,7 +379,8 @@ impl Toaster {
             if toast.id != id {
                 // Replaced through its stack tag: the old notification is over, the toast
                 // carries on under the new id. dunst reports these as expired too.
-                self.events.try_send(Event::Closed { id: toast.id, reason: CloseReason::Expired }).ok();
+                let replaced = ToastEvent::Closed { id: toast.id, reason: CloseReason::Expired };
+                self.events.try_send(Command::Toast(replaced)).ok();
                 if let Some(swipe) = self.swipe.as_mut().filter(|swipe| swipe.id == toast.id) {
                     swipe.id = id;
                 }
@@ -350,7 +427,7 @@ impl Toaster {
         id: u32,
         exit: Exit,
         offset: (f32, f32),
-        reason: CloseReason,
+        reason: Option<CloseReason>,
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
@@ -368,7 +445,9 @@ impl Toaster {
         toast.remaining = None;
         toast.timer_generation += 1;
         toast.animate(from, Geo { opacity: 0., content_opacity: 0., ..to }, now);
-        self.events.try_send(Event::Closed { id, reason }).ok();
+        if let Some(reason) = reason {
+            self.report(ToastEvent::Closed { id, reason });
+        }
         self.relayout();
         cx.notify();
     }
@@ -411,7 +490,7 @@ impl Toaster {
         let has_default_action =
             self.toasts.iter().any(|t| t.id == swipe.id && !t.closing && t.spec.default_action);
         if let Some(exit) = swipe.exit() {
-            self.dismiss(swipe.id, exit, offset, CloseReason::Dismissed, cx);
+            self.dismiss(swipe.id, exit, offset, Some(CloseReason::Dismissed), cx);
         } else if clicked && has_default_action {
             // A press released without moving is a click on the toast itself.
             self.invoke(swipe.id, "default", cx);
@@ -436,8 +515,11 @@ impl Toaster {
     }
 
     fn invoke(&mut self, id: u32, key: &str, cx: &mut Context<Self>) {
-        self.events.try_send(Event::ActionInvoked { id, key: key.to_string() }).ok();
-        self.dismiss(id, Exit::Edge, (0., 0.), CloseReason::Dismissed, cx);
+        if !self.toasts.iter().any(|toast| toast.id == id && !toast.closing) {
+            return;
+        }
+        self.report(ToastEvent::ActionInvoked { id, key: key.to_string() });
+        self.dismiss(id, Exit::Edge, (0., 0.), Some(CloseReason::Dismissed), cx);
     }
 
     fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
@@ -480,7 +562,7 @@ impl Toaster {
                 let still_due =
                     this.toasts.iter().any(|t| t.id == id && t.timer_generation == generation);
                 if still_due {
-                    this.dismiss(id, Exit::Edge, (0., 0.), CloseReason::Expired, cx);
+                    this.dismiss(id, Exit::Edge, (0., 0.), Some(CloseReason::Expired), cx);
                 }
             })
             .ok();
@@ -518,7 +600,7 @@ impl Toaster {
     }
 
     fn render_toast(&self, toast: &Toast, now: Instant, cx: &mut Context<Self>) -> AnyElement {
-        let theme = &self.theme;
+        let theme = &toast.spec.theme(&self.theme);
         let mut geo = toast.current(now);
         if let Some(swipe) = self.swipe.as_ref().filter(|swipe| swipe.id == toast.id) {
             geo.x += swipe.dx;
@@ -651,7 +733,7 @@ impl Toaster {
                     .hover(|style| style.bg(ghost_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dismiss(id, Exit::Edge, (0., 0.), CloseReason::Dismissed, cx);
+                        this.dismiss(id, Exit::Edge, (0., 0.), Some(CloseReason::Dismissed), cx);
                     }))
             });
 

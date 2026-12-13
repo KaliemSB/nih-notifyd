@@ -1,47 +1,53 @@
-//! shadcn-styled desktop notifications for X11, rendered with GPUI.
+//! nih-notifyd: shadcn-styled desktop notifications for X11, rendered with GPUI.
 
+mod config;
 mod corner;
+mod daemon;
 mod dbus;
+mod format;
 mod input_region;
 mod markup;
 mod notification;
+mod rules;
+mod script;
 mod stack;
 mod struts;
 mod theme;
 mod toaster;
+mod window;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use async_channel::Sender;
-use gpui::{
-    App, AssetSource, AsyncApp, Bounds, Font, FontStyle, FontWeight, QuitMode, SharedString,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, font, point,
-    prelude::*, px,
-};
+use async_signal::{Signal as UnixSignal, Signals};
+use futures_lite::StreamExt;
+use gpui::{App, AssetSource, QuitMode, SharedString};
 use gpui_platform::application;
-use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt;
+use zbus::zvariant::{OwnedValue, Value};
 
-use corner::Corner;
-use dbus::{Event, Request};
-use notification::{Action, Kind, Notification};
-use struts::Insets;
-use theme::Theme;
-use toaster::Toaster;
+use config::Config;
+use daemon::{Command, Control, Daemon, PAUSED, SharedState, Signal};
+use notification::Incoming;
 
-/// Distance between the stack and the screen's edges or bars, unless `NIH_NOTIFYD_MARGIN` says.
-const DEFAULT_MARGIN: f32 = 16.;
+const USAGE: &str = "\
+Usage: nih-notifyd [OPTIONS]
 
-/// How toasts look and where they go; the same for every window opened.
-#[derive(Clone)]
-struct Settings {
-    theme: Theme,
-    font_family: SharedString,
-    corner: Corner,
-    /// Distance kept between the stack and the screen's edges or bars.
-    margin: Insets,
-}
+Options:
+  -c, --config PATH  Read this configuration file instead of
+                     $XDG_CONFIG_HOME/nih-notifyd/config.toml
+      --demo         Show sample notifications instead of serving D-Bus
+  -h, --help         Print this help
+  -V, --version      Print the version
+
+Signals:
+  SIGUSR1  pause notifications
+  SIGUSR2  resume notifications
+  SIGHUP   reload the configuration
+
+Control a running daemon with nih-notifyctl.";
 
 struct Assets;
 
@@ -80,176 +86,79 @@ fn compositor_running() -> bool {
     check().unwrap_or(false)
 }
 
-/// Width of the X screen in device pixels.
-fn x11_screen_width() -> Option<f32> {
-    let (connection, screen) = x11rb::connect(None).ok()?;
-    Some(f32::from(connection.setup().roots[screen].width_in_pixels))
+struct Arguments {
+    config: Option<PathBuf>,
+    demo: bool,
 }
 
-/// Place the toast window in a corner of the screen, so that the stack ends up `margin`
-/// away from the screen's edges, or from the bars along them.
-fn window_options(cx: &App, corner: Corner, margin: Insets) -> Option<WindowOptions> {
-    let display = cx.primary_display()?;
-    let screen = display.bounds();
-    let window_size = toaster::window_size();
-
-    // Bars are measured in device pixels; GPUI's display is the whole X screen in logical ones.
-    let bars = struts::reserved_on_screen();
-    let scale = x11_screen_width().map_or(1., |width| width / f32::from(screen.size.width));
-    // The window already keeps the stack `EDGE_MARGIN` inside its own edges.
-    let inset = |bar: f32, margin: f32| px(bar / scale + margin - toaster::EDGE_MARGIN);
-    let origin = point(
-        if corner.is_left() {
-            screen.left() + inset(bars.left, margin.left)
-        } else {
-            screen.right() - window_size.width - inset(bars.right, margin.right)
-        },
-        if corner.is_bottom() {
-            screen.bottom() - window_size.height - inset(bars.bottom, margin.bottom)
-        } else {
-            screen.top() + inset(bars.top, margin.top)
-        },
-    );
-    Some(WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: window_size })),
-        display_id: Some(display.id()),
-        titlebar: None,
-        window_background: WindowBackgroundAppearance::Transparent,
-        focus: false,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        ..Default::default()
-    })
-}
-
-/// Pick the font for toast text: `NIH_NOTIFYD_FONT` if set, otherwise the system UI font,
-/// unless it cannot render bold and italic.
-///
-/// GPUI sees a variable font as a single face per file, so a family shipped that way
-/// (Adwaita Sans, for one) draws bold text at regular weight. In that case fall back to the
-/// first installed family that has separate bold and italic faces.
-fn choose_font(cx: &App) -> SharedString {
-    const SYSTEM: &str = ".SystemUIFont";
-    const FALLBACKS: [&str; 6] =
-        ["Geist", "Inter", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"];
-
-    let text_system = cx.text_system();
-    let installed = text_system.all_font_names();
-    if let Ok(family) = std::env::var("NIH_NOTIFYD_FONT") {
-        if installed.contains(&family) {
-            return family.into();
+fn arguments() -> Arguments {
+    let mut parsed = Arguments { config: None, demo: false };
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "-c" | "--config" => match arguments.next() {
+                Some(path) => parsed.config = Some(PathBuf::from(path)),
+                None => fail(&format!("{argument} needs a path\n\n{USAGE}")),
+            },
+            "--demo" => parsed.demo = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("nih-notifyd {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            other => fail(&format!("unknown argument {other:?}\n\n{USAGE}")),
         }
-        eprintln!("nih-notifyd: font {family:?} is not installed, using the default");
     }
-
-    let has_styles = |family: &str| {
-        let regular = font(family.to_string());
-        let bold = Font { weight: FontWeight::BOLD, ..regular.clone() };
-        let italic = Font { style: FontStyle::Italic, ..regular.clone() };
-        let regular = text_system.resolve_font(&regular);
-        regular != text_system.resolve_font(&bold) && regular != text_system.resolve_font(&italic)
-    };
-    if has_styles(SYSTEM) {
-        return SYSTEM.into();
-    }
-    FALLBACKS
-        .into_iter()
-        .find(|family| installed.iter().any(|name| name == family) && has_styles(family))
-        .unwrap_or(SYSTEM)
-        .into()
+    parsed
 }
 
-/// Open the toast window showing a first notification.
-async fn open_window(
-    cx: &mut AsyncApp,
-    notification: Notification,
-    settings: Settings,
-    events: Sender<Event>,
-) -> Option<WindowHandle<Toaster>> {
-    let Settings { theme, font_family, corner, margin } = settings;
-    let Some(options) = cx.update(|cx| window_options(cx, corner, margin)) else {
-        eprintln!("nih-notifyd: no display to show notifications on");
-        return None;
-    };
-    let opened = cx
-        .open_window(options, move |window, cx| {
-            cx.new(|cx| {
-                let mut toaster = Toaster::new(theme, font_family, corner, events);
-                toaster.add(notification, window, cx);
-                toaster
-            })
-        })
-        .await;
-    opened.inspect_err(|error| eprintln!("nih-notifyd: failed to open window: {error}")).ok()
+fn fail(message: &str) -> ! {
+    eprintln!("nih-notifyd: {message}");
+    std::process::exit(1);
 }
 
 /// Sample notifications for `--demo`, exercising each part of a toast.
-fn demo_notifications() -> Vec<Notification> {
-    let base = |id: u32, summary: &str, body: Option<&str>| Notification {
-        id,
-        summary: summary.into(),
-        body: body.map(Into::into),
-        styles: Vec::new(),
-        links: Vec::new(),
-        actions: Vec::new(),
-        default_action: false,
-        kind: None,
-        image: None,
-        progress: None,
-        stack_tag: None,
-        timeout: None,
+fn demo_notifications() -> Vec<Incoming> {
+    let hints = |entries: Vec<(&str, Value<'static>)>| -> HashMap<String, OwnedValue> {
+        entries
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_string(), OwnedValue::try_from(value).ok()?)))
+            .collect()
     };
-    let action = |key: &str, label: &str| Action { key: key.into(), label: label.into() };
+    let notify = |id, summary, body, actions: &[&str], entries| {
+        let actions: Vec<String> = actions.iter().map(|text| text.to_string()).collect();
+        Incoming::from_dbus(id, "demo", "", summary, body, &actions, &hints(entries), 0)
+    };
     vec![
-        Notification {
-            actions: vec![action("undo", "Undo")],
-            ..base(1, "Event created", Some("Sunday, December 3 at 9:00 AM"))
-        },
-        Notification {
-            kind: Some(Kind::Success),
-            ..base(
-                2,
-                "Build finished",
-                Some(
-                    "Compiled with no warnings. Longer descriptions wrap onto several lines \
-                     and the toast grows to fit them.",
-                ),
-            )
-        },
-        Notification {
-            actions: vec![action("decline", "Decline"), action("answer", "Answer")],
-            ..base(3, "Incoming call", Some("Ada Lovelace"))
-        },
-        Notification { kind: Some(Kind::Loading), progress: Some(62), ..base(4, "Uploading…", None) },
-        Notification { kind: Some(Kind::Error), ..base(5, "Battery low", None) },
+        notify(1, "Event created", "Sunday, December 3 at 9:00 AM", &["undo", "Undo"], vec![]),
+        notify(
+            2,
+            "Build finished",
+            "Compiled with <b>no warnings</b>. Longer descriptions wrap onto several lines and \
+             the toast grows to fit them.",
+            &[],
+            vec![("category", Value::from("transfer.complete"))],
+        ),
+        notify(3, "Incoming call", "Ada Lovelace", &["decline", "Decline", "answer", "Answer"], vec![]),
+        notify(
+            4,
+            "Uploading…",
+            "",
+            &[],
+            vec![("category", Value::from("transfer")), ("value", Value::I32(62))],
+        ),
+        notify(5, "Battery low", "", &[], vec![("urgency", Value::U8(2))]),
     ]
 }
 
 fn main() {
-    let demo = std::env::args().any(|argument| argument == "--demo");
-    let theme = match std::env::var("NIH_NOTIFYD_THEME").as_deref() {
-        Ok("light") => Theme::light(),
-        _ => Theme::dark(),
-    };
-    let corner = match std::env::var("NIH_NOTIFYD_CORNER") {
-        Ok(name) => Corner::parse(&name).unwrap_or_else(|| {
-            let names = Corner::NAMES.join(", ");
-            eprintln!("nih-notifyd: unknown corner {name:?}, using the default. Corners: {names}");
-            Corner::default()
-        }),
-        Err(_) => Corner::default(),
-    };
-    let margin = match std::env::var("NIH_NOTIFYD_MARGIN") {
-        Ok(text) => Insets::from_css(&text).unwrap_or_else(|| {
-            eprintln!(
-                "nih-notifyd: cannot read margin {text:?}, using the default. \
-                 Give 1 to 4 numbers, as for CSS margin."
-            );
-            Insets::uniform(DEFAULT_MARGIN)
-        }),
-        Err(_) => Insets::uniform(DEFAULT_MARGIN),
-    };
+    let arguments = arguments();
+    let config_path = arguments.config.unwrap_or_else(Config::default_path);
+    // A configuration with a mistake is not half-applied: say what is wrong and stop.
+    let config = Config::load(&config_path).unwrap_or_else(|error| fail(&error));
     if !compositor_running() {
         eprintln!(
             "nih-notifyd: no compositor found. Start one (for example picom); \
@@ -257,60 +166,61 @@ fn main() {
         );
     }
 
-    let (requests, incoming) = async_channel::unbounded::<Request>();
-    let (events, outgoing) = async_channel::unbounded::<Event>();
+    let (commands, inbox) = async_channel::unbounded::<Command>();
+    let (signals, outbox) = async_channel::unbounded::<Signal>();
+    let state = SharedState::default();
+    let demo = arguments.demo;
 
     // Without windows most of the time, the app must not quit when the last one closes.
     application().with_assets(Assets).with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
         if demo {
+            let commands = commands.clone();
             cx.spawn(async move |cx| {
                 for notification in demo_notifications() {
-                    requests.send(Request::Notify(notification)).await.ok();
+                    commands.send(Command::Notify(notification)).await.ok();
                     cx.background_executor().timer(Duration::from_millis(1200)).await;
                 }
                 // Stand in for the D-Bus side: report what would have been sent as signals.
-                while let Ok(event) = outgoing.recv().await {
-                    match event {
-                        Event::Closed { id, reason } => println!("closed: id={id} reason={reason:?}"),
-                        Event::ActionInvoked { id, key } => println!("action: id={id} key={key}"),
+                while let Ok(signal) = outbox.recv().await {
+                    match signal {
+                        Signal::Closed { id, reason } => println!("closed: id={id} reason={reason:?}"),
+                        Signal::ActionInvoked { id, key } => println!("action: id={id} key={key}"),
+                        _ => {}
                     }
                 }
             })
             .detach();
         } else {
+            let (commands, state) = (commands.clone(), state.clone());
             cx.background_executor()
                 .spawn(async move {
-                    if let Err(error) = dbus::serve(requests, outgoing).await {
-                        eprintln!("nih-notifyd: cannot serve notifications on the session bus: {error}");
-                        std::process::exit(1);
+                    if let Err(error) = dbus::serve(commands, state, outbox).await {
+                        fail(&format!("cannot serve notifications on the session bus: {error}"));
                     }
                 })
                 .detach();
         }
 
-        let settings = Settings { theme, font_family: choose_font(cx), corner, margin };
+        let from_signals = commands.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let listened = Signals::new([UnixSignal::Usr1, UnixSignal::Usr2, UnixSignal::Hup]);
+                let Ok(mut unix_signals) = listened else {
+                    eprintln!("nih-notifyd: cannot listen for signals");
+                    return;
+                };
+                while let Some(Ok(signal)) = unix_signals.next().await {
+                    let control = match signal {
+                        UnixSignal::Usr1 => Control::SetPauseLevel(PAUSED),
+                        UnixSignal::Usr2 => Control::SetPauseLevel(0),
+                        _ => Control::Reload(None),
+                    };
+                    from_signals.send(Command::Control(control)).await.ok();
+                }
+            })
+            .detach();
 
-        // The window only exists while there are toasts; it closes itself when the last one goes.
-        cx.spawn(async move |cx| {
-            let mut window: Option<WindowHandle<Toaster>> = None;
-            while let Ok(request) = incoming.recv().await {
-                let mut request = Some(request);
-                if let Some(handle) = window {
-                    let delivered = handle.update(cx, |toaster, window, cx| {
-                        if let Some(request) = request.take() {
-                            toaster.handle(request, window, cx);
-                        }
-                    });
-                    if delivered.is_err() {
-                        window = None;
-                    }
-                }
-                // Closing a notification that is no longer shown needs no window.
-                if let Some(Request::Notify(notification)) = request {
-                    window = open_window(cx, notification, settings.clone(), events.clone()).await;
-                }
-            }
-        })
-        .detach();
+        let daemon = Daemon::new(config, config_path, state, signals, commands);
+        cx.spawn(async move |cx| daemon.run(inbox, cx).await).detach();
     });
 }

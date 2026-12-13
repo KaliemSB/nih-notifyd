@@ -1,15 +1,19 @@
-//! A desktop notification as received over D-Bus, reduced to what a toast shows.
+//! Notifications: as they arrive over D-Bus ([`Incoming`]), and as they are shown
+//! once the configuration has had its say ([`Notification`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use zbus::zvariant::OwnedValue;
 
+use crate::config::Config;
+use crate::format::{self, Fields};
 use crate::markup::{self, Link, StyleRun};
+use crate::rules::Colors;
 
-/// Auto-dismiss delay when the sender leaves it up to the server.
+/// Auto-dismiss delay when neither the sender nor the configuration gives one.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Vendor hint selecting a status icon: `success`, `info`, `warning`, `error` or `loading`.
 const KIND_HINT: &str = "x-nih-notifyd-type";
@@ -22,6 +26,38 @@ const MAX_IMAGE_SIDE: i32 = 4096;
 /// Pixel size asked of the icon theme; toasts show images at 40px, doubled for HiDPI.
 const ICON_SIZE: u16 = 96;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Urgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
+}
+
+impl Urgency {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Normal, Self::Critical];
+
+    fn from_hint(value: u8) -> Self {
+        match value {
+            0 => Self::Low,
+            2 => Self::Critical,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|urgency| urgency.name() == name.trim().to_ascii_lowercase())
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::Critical => "critical",
+        }
+    }
+}
+
 /// Status icon shown next to the text, as in the shadcn toast `type` option.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -33,7 +69,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn parse(name: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "success" => Self::Success,
             "info" => Self::Info,
@@ -44,14 +80,10 @@ impl Kind {
         })
     }
 
-    /// Notifications carry no status type. Senders that know about nih-notifyd name one
-    /// with the `x-nih-notifyd-type` hint. For all others, derive one from what the
-    /// specification does define: the `category` hint first, since it is more specific,
-    /// then urgency.
-    fn infer(hint: Option<&str>, category: Option<&str>, urgency: Option<u8>) -> Option<Self> {
-        if let Some(kind) = hint.and_then(Self::parse) {
-            return Some(kind);
-        }
+    /// Notifications carry no status type. Unless a rule or the sender names one, derive
+    /// it from what the specification does define: the category first, since it is more
+    /// specific, then urgency.
+    fn infer(category: Option<&str>, urgency: Urgency) -> Option<Self> {
         let from_category = category.and_then(|category| match category {
             "transfer.complete" => Some(Self::Success),
             "transfer" => Some(Self::Loading),
@@ -60,9 +92,9 @@ impl Kind {
             _ => None,
         });
         from_category.or(match urgency {
-            Some(0) => Some(Self::Info),
-            Some(2) => Some(Self::Error),
-            _ => None,
+            Urgency::Low => Some(Self::Info),
+            Urgency::Critical => Some(Self::Error),
+            Urgency::Normal => None,
         })
     }
 }
@@ -71,7 +103,7 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Image {
     /// Raw pixels sent inline, converted to tightly packed BGRA.
-    Pixels { width: u32, height: u32, bgra: Vec<u8> },
+    Pixels { width: u32, height: u32, bgra: Arc<[u8]> },
     File(PathBuf),
 }
 
@@ -81,31 +113,39 @@ pub struct Action {
     pub label: String,
 }
 
+/// A notification as sent: the arguments of `org.freedesktop.Notifications.Notify`,
+/// with the hints that matter picked out. Rules match and modify this.
 #[derive(Clone, Debug)]
-pub struct Notification {
+pub struct Incoming {
     pub id: u32,
+    pub app_name: String,
+    /// Icon name, file path or `file://` URI.
+    pub app_icon: String,
+    /// Plain text.
     pub summary: String,
-    pub body: Option<String>,
-    /// Bold, italic and underlined ranges of the body.
-    pub styles: Vec<StyleRun>,
-    /// Clickable ranges of the body.
-    pub links: Vec<Link>,
-    /// Actions shown as buttons.
+    /// May carry markup.
+    pub body: String,
     pub actions: Vec<Action>,
-    /// Whether clicking the toast itself invokes the `default` action.
+    /// Whether the sender offers a `default` action, invoked by clicking the toast.
     pub default_action: bool,
-    pub kind: Option<Kind>,
-    pub image: Option<Image>,
-    /// Percentage from the `value` hint, shown as a progress bar.
+    pub urgency: Urgency,
+    pub category: Option<String>,
+    pub desktop_entry: Option<String>,
+    pub stack_tag: Option<String>,
+    pub transient: bool,
+    /// Percentage from the `value` hint.
     pub progress: Option<u8>,
-    /// Sending application and tag. A notification replaces the one shown with the same pair.
-    pub stack_tag: Option<(String, String)>,
-    /// `None` keeps the notification until it is closed.
-    pub timeout: Option<Duration>,
+    pub kind_hint: Option<Kind>,
+    /// From the `image-data` or `image-path` hint; shown in preference to `app_icon`.
+    pub image_hint: Option<Image>,
+    /// From the deprecated `icon_data` hint; shown when nothing else is.
+    pub legacy_icon: Option<Image>,
+    /// Milliseconds; 0 for never, negative to let the server decide.
+    pub expire_timeout: i32,
+    pub received: SystemTime,
 }
 
-impl Notification {
-    /// Build from the arguments of `org.freedesktop.Notifications.Notify`.
+impl Incoming {
     #[allow(clippy::too_many_arguments)]
     pub fn from_dbus(
         id: u32,
@@ -118,18 +158,16 @@ impl Notification {
         expire_timeout: i32,
     ) -> Self {
         let text = |key: &str| hints.get(key).and_then(|v| <&str>::try_from(v).ok());
-        let urgency = hints.get("urgency").and_then(|v| u8::try_from(v).ok());
-        let critical = urgency == Some(2);
+        let flag = |key: &str| {
+            let value = hints.get(key)?;
+            bool::try_from(value).ok().or_else(|| u32::try_from(value).ok().map(|n| n != 0))
+        };
+        let pixels = |key: &str| hints.get(key).and_then(image_data);
 
         // Senders disagree on whether `value` is signed.
         let progress = hints.get("value").and_then(|v| {
             i32::try_from(v).ok().or_else(|| u32::try_from(v).ok().map(|value| value.min(100) as i32))
         });
-        let stack_tag = STACK_TAG_HINTS
-            .iter()
-            .find_map(|hint| text(hint))
-            .filter(|tag| !tag.is_empty())
-            .map(|tag| (app_name.to_string(), tag.to_string()));
 
         // Actions arrive as a flat list of alternating keys and labels.
         let mut default_action = false;
@@ -142,17 +180,75 @@ impl Notification {
             }
         }
 
-        let kind = Kind::infer(text(KIND_HINT), text("category"), urgency);
+        Self {
+            id,
+            app_name: app_name.to_string(),
+            app_icon: app_icon.to_string(),
+            summary: summary.to_string(),
+            body: body.to_string(),
+            actions: buttons,
+            default_action,
+            urgency: hints
+                .get("urgency")
+                .and_then(|v| u8::try_from(v).ok())
+                .map(Urgency::from_hint)
+                .unwrap_or_default(),
+            category: text("category").map(str::to_string),
+            desktop_entry: text("desktop-entry").map(str::to_string),
+            stack_tag: STACK_TAG_HINTS
+                .iter()
+                .find_map(|hint| text(hint))
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_string),
+            transient: flag("transient").unwrap_or(false),
+            progress: progress.map(|value| value.clamp(0, 100) as u8),
+            kind_hint: text(KIND_HINT).and_then(Kind::parse),
+            image_hint: pixels("image-data")
+                .or_else(|| pixels("image_data"))
+                .or_else(|| text("image-path").and_then(resolve))
+                .or_else(|| text("image_path").and_then(resolve)),
+            legacy_icon: pixels("icon_data"),
+            expire_timeout,
+            received: SystemTime::now(),
+        }
+    }
 
-        let timeout = match expire_timeout {
-            0 => None,
-            millis if millis > 0 => Some(Duration::from_millis(millis as u64)),
-            // Critical notifications stay until dealt with.
-            _ => (!critical).then_some(DEFAULT_TIMEOUT),
+    /// Apply the configuration: per-urgency settings, then every matching rule in order,
+    /// then the text formats.
+    pub fn present(self, config: &Config) -> Notification {
+        let modifiers = config.modifiers_for(&self);
+        let urgency = modifiers.urgency.unwrap_or(self.urgency);
+        let category = modifiers.set_category.clone().or(self.category);
+        let app_icon = modifiers.new_icon.clone().unwrap_or(self.app_icon);
+
+        let built_in = (urgency != Urgency::Critical).then_some(DEFAULT_TIMEOUT);
+        let timeout = match modifiers.override_timeout {
+            Some(forced) => forced,
+            None => match self.expire_timeout {
+                0 => None,
+                millis if millis > 0 => Some(Duration::from_millis(millis as u64)),
+                _ => modifiers.timeout.unwrap_or(built_in),
+            },
         };
 
-        let mut body = markup::parse(body);
-        let mut image = image(app_icon, hints);
+        let fields = Fields {
+            app_name: &self.app_name,
+            summary: &self.summary,
+            body: &self.body,
+            icon: &app_icon,
+            progress: self.progress,
+        };
+        let title_format = modifiers.title_format.as_deref().unwrap_or(&config.title_format);
+        let body_format = modifiers.body_format.as_deref().unwrap_or(&config.body_format);
+        let summary = markup::to_plain(&format::expand_plain(title_format, &fields));
+        let mut body = markup::parse(&format::expand_markup(body_format, &fields));
+
+        // The order the specification gives, with the configured fallback last.
+        let mut image = self
+            .image_hint
+            .or_else(|| resolve(&app_icon))
+            .or(self.legacy_icon)
+            .or_else(|| modifiers.default_icon.as_deref().and_then(resolve));
         if image.is_none() {
             // No image of its own: show the first one from the body that can be loaded,
             // in place of its alternative text.
@@ -166,33 +262,80 @@ impl Notification {
             }
         }
 
-        Self {
-            id,
-            summary: markup::to_plain(summary),
+        Notification {
+            id: self.id,
+            kind: modifiers.kind.or(self.kind_hint).or_else(|| Kind::infer(category.as_deref(), urgency)),
+            stack_tag: modifiers
+                .set_stack_tag
+                .clone()
+                .or(self.stack_tag)
+                .map(|tag| (self.app_name.clone(), tag)),
+            app_name: self.app_name,
+            icon: app_icon,
+            urgency,
+            category,
+            desktop_entry: self.desktop_entry,
+            summary,
             body: (!body.text.is_empty()).then_some(body.text),
             styles: body.styles,
             links: body.links,
-            actions: buttons,
-            default_action,
-            kind,
+            actions: self.actions,
+            default_action: self.default_action,
             image,
-            progress: progress.map(|value| value.clamp(0, 100) as u8),
-            stack_tag,
+            progress: self.progress,
             timeout,
+            colors: modifiers.colors,
+            transient: modifiers.set_transient.unwrap_or(self.transient),
+            skip_display: modifiers.skip_display.unwrap_or(false),
+            history_ignore: modifiers.history_ignore.unwrap_or(false),
+            override_pause_level: modifiers.override_pause_level.unwrap_or(0),
+            script: modifiers.script,
+            received: self.received,
         }
     }
 }
 
-/// Pick the notification's image, in the order the specification gives.
-fn image(app_icon: &str, hints: &HashMap<String, OwnedValue>) -> Option<Image> {
-    let pixels = |key: &str| hints.get(key).and_then(image_data);
-    let named = |key: &str| hints.get(key).and_then(|v| <&str>::try_from(v).ok()).and_then(resolve);
-    pixels("image-data")
-        .or_else(|| pixels("image_data"))
-        .or_else(|| named("image-path"))
-        .or_else(|| named("image_path"))
-        .or_else(|| resolve(app_icon))
-        .or_else(|| pixels("icon_data"))
+/// A notification ready to be shown, kept in history, or handed to a script.
+#[derive(Clone, Debug)]
+pub struct Notification {
+    pub id: u32,
+    pub app_name: String,
+    /// Icon name or path the sender or a rule gave, for scripts.
+    pub icon: String,
+    pub urgency: Urgency,
+    pub category: Option<String>,
+    pub desktop_entry: Option<String>,
+    /// The toast's title.
+    pub summary: String,
+    pub body: Option<String>,
+    /// Bold, italic and underlined ranges of the body.
+    pub styles: Vec<StyleRun>,
+    /// Clickable ranges of the body.
+    pub links: Vec<Link>,
+    /// Actions shown as buttons.
+    pub actions: Vec<Action>,
+    /// Whether clicking the toast itself invokes the `default` action.
+    pub default_action: bool,
+    pub kind: Option<Kind>,
+    pub image: Option<Image>,
+    /// Percentage shown as a progress bar.
+    pub progress: Option<u8>,
+    /// Sending application and tag. A notification replaces the one shown with the same pair.
+    pub stack_tag: Option<(String, String)>,
+    /// `None` keeps the notification until it is closed.
+    pub timeout: Option<Duration>,
+    /// Colors that replace the theme's for this notification.
+    pub colors: Colors,
+    /// Transient notifications are not kept in history.
+    pub transient: bool,
+    /// Never shown, only recorded.
+    pub skip_display: bool,
+    pub history_ignore: bool,
+    /// Shown while the pause level is at or below this.
+    pub override_pause_level: u32,
+    /// Program to run when the notification is shown.
+    pub script: Option<String>,
+    pub received: SystemTime,
 }
 
 /// Decode an `image-data` hint: `(width, height, rowstride, has_alpha, bits_per_sample, channels, data)`.
@@ -201,7 +344,7 @@ fn image_data(value: &OwnedValue) -> Option<Image> {
     let (width, height, rowstride, _, bits_per_sample, channels, data) =
         Raw::try_from(value.try_clone().ok()?).ok()?;
     let bgra = packed_bgra(width, height, rowstride, bits_per_sample, channels, &data)?;
-    Some(Image::Pixels { width: width as u32, height: height as u32, bgra })
+    Some(Image::Pixels { width: width as u32, height: height as u32, bgra: bgra.into() })
 }
 
 /// Convert RGB or RGBA rows, possibly padded to `rowstride`, into tightly packed BGRA.
@@ -289,40 +432,46 @@ fn percent_decode(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use zbus::zvariant::Value;
 
-    fn hints(entries: Vec<(&str, Value<'static>)>) -> HashMap<String, OwnedValue> {
+    pub fn hints(entries: Vec<(&str, Value<'static>)>) -> HashMap<String, OwnedValue> {
         entries.into_iter().map(|(key, value)| (key.to_string(), value.try_into().unwrap())).collect()
     }
 
-    fn notify(actions: &[&str], hints: &HashMap<String, OwnedValue>, expire: i32) -> Notification {
+    /// A notification from "app" titled "Title" with body "<b>Body</b>".
+    pub fn incoming(actions: &[&str], hints: &HashMap<String, OwnedValue>, expire: i32) -> Incoming {
         let actions: Vec<String> = actions.iter().map(|s| s.to_string()).collect();
-        Notification::from_dbus(7, "app", "", "Title", "<b>Body</b>", &actions, hints, expire)
+        Incoming::from_dbus(7, "app", "", "Title", "<b>Body</b>", &actions, hints, expire)
+    }
+
+    fn shown(actions: &[&str], hints: &HashMap<String, OwnedValue>, expire: i32) -> Notification {
+        incoming(actions, hints, expire).present(&Config::default())
     }
 
     #[test]
     fn default_action_is_not_a_button() {
-        let n = notify(&["default", "Open", "reply", "Reply"], &HashMap::new(), -1);
+        let n = shown(&["default", "Open", "reply", "Reply"], &HashMap::new(), -1);
         assert!(n.default_action);
         assert_eq!(n.actions, [Action { key: "reply".into(), label: "Reply".into() }]);
         assert_eq!(n.body.as_deref(), Some("Body"));
+        assert_eq!(n.summary, "Title");
     }
 
     #[test]
     fn timeout_follows_the_request_then_urgency() {
         let critical = hints(vec![("urgency", Value::U8(2))]);
-        assert_eq!(notify(&[], &HashMap::new(), -1).timeout, Some(DEFAULT_TIMEOUT));
-        assert_eq!(notify(&[], &HashMap::new(), 0).timeout, None);
-        assert_eq!(notify(&[], &HashMap::new(), 1500).timeout, Some(Duration::from_millis(1500)));
-        assert_eq!(notify(&[], &critical, -1).timeout, None);
-        assert_eq!(notify(&[], &critical, 1500).timeout, Some(Duration::from_millis(1500)));
+        assert_eq!(shown(&[], &HashMap::new(), -1).timeout, Some(DEFAULT_TIMEOUT));
+        assert_eq!(shown(&[], &HashMap::new(), 0).timeout, None);
+        assert_eq!(shown(&[], &HashMap::new(), 1500).timeout, Some(Duration::from_millis(1500)));
+        assert_eq!(shown(&[], &critical, -1).timeout, None);
+        assert_eq!(shown(&[], &critical, 1500).timeout, Some(Duration::from_millis(1500)));
     }
 
     #[test]
     fn kind_is_inferred_from_category_then_urgency() {
-        let kind = |entries| notify(&[], &hints(entries), -1).kind;
+        let kind = |entries| shown(&[], &hints(entries), -1).kind;
         let category = |name: &'static str| ("category", Value::from(name));
         assert_eq!(kind(vec![]), None);
         assert_eq!(kind(vec![("urgency", Value::U8(1))]), None);
@@ -346,32 +495,53 @@ mod tests {
     #[test]
     fn stack_tag_is_read_from_any_known_hint_and_scoped_to_the_app() {
         for hint in STACK_TAG_HINTS {
-            let n = notify(&[], &hints(vec![(hint, Value::from("volume"))]), -1);
+            let n = shown(&[], &hints(vec![(hint, Value::from("volume"))]), -1);
             assert_eq!(n.stack_tag, Some(("app".to_string(), "volume".to_string())));
         }
-        assert_eq!(notify(&[], &HashMap::new(), -1).stack_tag, None);
+        assert_eq!(shown(&[], &HashMap::new(), -1).stack_tag, None);
         let empty = hints(vec![("x-dunst-stack-tag", Value::from(""))]);
-        assert_eq!(notify(&[], &empty, -1).stack_tag, None);
+        assert_eq!(shown(&[], &empty, -1).stack_tag, None);
     }
 
     #[test]
     fn progress_accepts_signed_and_unsigned_values_and_is_clamped() {
-        let progress = |value| notify(&[], &hints(vec![("value", value)]), -1).progress;
+        let progress = |value| incoming(&[], &hints(vec![("value", value)]), -1).progress;
         assert_eq!(progress(Value::I32(42)), Some(42));
         assert_eq!(progress(Value::U32(42)), Some(42));
         assert_eq!(progress(Value::I32(-5)), Some(0));
         assert_eq!(progress(Value::I32(250)), Some(100));
         assert_eq!(progress(Value::U32(u32::MAX)), Some(100));
-        assert_eq!(notify(&[], &HashMap::new(), -1).progress, None);
+        assert_eq!(incoming(&[], &HashMap::new(), -1).progress, None);
+    }
+
+    #[test]
+    fn hints_describing_the_notification_are_kept_for_rules() {
+        let n = incoming(
+            &[],
+            &hints(vec![
+                ("urgency", Value::U8(0)),
+                ("category", Value::from("im.received")),
+                ("desktop-entry", Value::from("org.example.Chat")),
+                ("transient", Value::Bool(true)),
+            ]),
+            -1,
+        );
+        assert_eq!(n.urgency, Urgency::Low);
+        assert_eq!(n.category.as_deref(), Some("im.received"));
+        assert_eq!(n.desktop_entry.as_deref(), Some("org.example.Chat"));
+        assert!(n.transient);
+        // Some senders give the flag as a number.
+        assert!(incoming(&[], &hints(vec![("transient", Value::U32(1))]), -1).transient);
+        assert!(!incoming(&[], &HashMap::new(), -1).transient);
     }
 
     #[test]
     fn image_data_hint_is_decoded() {
         // 2x1 RGB with one byte of row padding.
         let raw = (2i32, 1i32, 7i32, false, 8i32, 3i32, vec![1u8, 2, 3, 4, 5, 6, 0]);
-        let n = notify(&[], &hints(vec![("image-data", Value::from(raw))]), -1);
-        let expected = Image::Pixels { width: 2, height: 1, bgra: vec![3, 2, 1, 255, 6, 5, 4, 255] };
-        assert_eq!(n.image, Some(expected));
+        let n = shown(&[], &hints(vec![("image-data", Value::from(raw))]), -1);
+        let bgra: Arc<[u8]> = vec![3, 2, 1, 255, 6, 5, 4, 255].into();
+        assert_eq!(n.image, Some(Image::Pixels { width: 2, height: 1, bgra }));
     }
 
     #[test]
@@ -380,7 +550,7 @@ mod tests {
         std::fs::write(&file, b"not really a png").unwrap();
         let body = format!("<img src=\"file://{}\" alt=\"avatar\"/> <b>hello</b>", file.display());
         let notify = |hints: &HashMap<String, OwnedValue>| {
-            Notification::from_dbus(1, "app", "", "Title", &body, &[], hints, -1)
+            Incoming::from_dbus(1, "app", "", "Title", &body, &[], hints, -1).present(&Config::default())
         };
 
         let n = notify(&HashMap::new());
@@ -401,7 +571,8 @@ mod tests {
     #[test]
     fn body_image_that_cannot_be_loaded_shows_its_alternative_text() {
         let body = "<img src=\"https://x.test/a.png\" alt=\"remote\"/> and <img src=\"/no/such/file.png\" alt=\"missing\"/>";
-        let n = Notification::from_dbus(1, "app", "", "Title", body, &[], &HashMap::new(), -1);
+        let n = Incoming::from_dbus(1, "app", "", "Title", body, &[], &HashMap::new(), -1)
+            .present(&Config::default());
         assert_eq!(n.image, None);
         assert_eq!(n.body.as_deref(), Some("remote and missing"));
     }

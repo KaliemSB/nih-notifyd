@@ -3017,12 +3017,17 @@ name = "nih-notifyd"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-signal",
  "freedesktop-icons",
+ "futures-lite",
  "gpui",
  "gpui_platform",
  "image",
  "raw-window-handle",
+ "regex",
+ "serde",
  "smallvec",
+ "toml 0.8.23",
  "x11rb",
  "zbus 5.19.0",
 ]

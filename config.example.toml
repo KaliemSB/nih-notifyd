@@ -1,0 +1,117 @@
+# nih-notifyd configuration.
+#
+# Copy to ~/.config/nih-notifyd/config.toml (or $XDG_CONFIG_HOME/nih-notifyd/config.toml).
+# Every setting is optional; what is shown here is the default unless noted.
+# After editing, apply with `nih-notifyctl reload` or by sending SIGHUP. Appearance and
+# placement take effect with the next notification that opens the toast window.
+
+# Screen corner the toasts stack in: top-left, top-right, bottom-left, bottom-right.
+corner = "bottom-right"
+
+# Distance between the stack and the screen's edges, or the bars along them (bars are
+# detected automatically). Read like the CSS margin shorthand: one number for all
+# sides, or a list of 2, 3 or 4. Only the two sides of the chosen corner are used.
+margin = 16
+# margin = [16, 24]        # vertical, horizontal
+# margin = [8, 16, 40, 16] # top, right, bottom, left
+
+# dark or light.
+theme = "dark"
+
+# Font family for all toast text. Unset: the system UI font if it has real bold and
+# italic faces, otherwise the first installed of Geist, Inter, Noto Sans, Cantarell,
+# DejaVu Sans, Liberation Sans.
+# font = "Geist"
+
+# How many closed notifications `nih-notifyctl history` remembers. 0 keeps none.
+history_length = 20
+
+# Whether a notification brought back with `nih-notifyctl history-pop` stays until
+# closed. When false it times out again like the first time.
+sticky_history = true
+
+# Text of a toast's title and body. Placeholders:
+#   %a application name    %s summary    %b body
+#   %i icon name or path   %I icon name without its directory
+#   %p progress as "[ 42%]"   %n progress as "42"   %% a percent sign
+# The body may use markup: <b> <i> <u> <a href="..."> <img src="..." alt="...">.
+title_format = "%s"
+body_format = "%b"
+
+# Compare rule filters as regular expressions instead of wildcards (* and ?).
+# Either way a filter has to match the whole text.
+regex = false
+
+# Run a rule's script even for notifications that rule or another hides.
+always_run_script = false
+
+# Settings per urgency. Any modifier listed under "Rules" below can be used here,
+# except `urgency`.
+#
+# `timeout` is in seconds and applies when the sender leaves the choice to the server;
+# 0 keeps the notification until it is closed. Without these sections, low and normal
+# notifications stay 5 seconds and critical ones until closed.
+
+[urgency.low]
+# timeout = 5
+
+[urgency.normal]
+# timeout = 5
+
+[urgency.critical]
+# timeout = 0
+# background = "#450a0a"
+# foreground = "#fef2f2"
+# frame_color = "#7f1d1d"
+
+# Rules. Each needs a unique `name`. A rule applies to a notification when all of its
+# filters match; rules apply in the order written, later ones winning.
+# `nih-notifyctl rule NAME enable|disable|toggle` switches a rule at runtime.
+#
+# Filters:
+#   appname, summary, body, icon, category, desktop_entry, stack_tag
+#                      text, with * and ? wildcards (or regular expressions, see `regex`)
+#   msg_urgency        low, normal or critical: the urgency the notification was sent with
+#   match_transient    true or false
+#
+# Modifiers:
+#   timeout            seconds, used when the sender does not ask for one; 0 for never
+#   override_timeout   seconds, whatever the sender asks for; 0 for never
+#   urgency            low, normal or critical
+#   type               status icon: success, info, warning, error or loading
+#   background, foreground, frame_color, highlight
+#                      colors as #rrggbb or #rrggbbaa; highlight is the progress bar
+#   title_format, body_format
+#   new_icon           icon name or path that replaces the notification's
+#   default_icon       icon name or path used when it has none
+#   skip_display       true to never show it; it still goes to history
+#   history_ignore     true to keep it out of history
+#   set_stack_tag      notifications of one application sharing a tag replace each other
+#   set_category, set_transient
+#   override_pause_level
+#                      0 to 100; the notification is shown while the pause level is at or
+#                      below this. 100 gets through `nih-notifyctl set-paused true`.
+#   script             program to run when the notification is shown. It gets the
+#                      application name, summary, body, icon and urgency as arguments,
+#                      and NIH_NOTIFYD_* variables in its environment.
+#   enabled            false to start with the rule switched off
+
+# [[rule]]
+# name = "mute spotify"
+# appname = "Spotify"
+# skip_display = true
+# history_ignore = true
+
+# [[rule]]
+# name = "calls always ring"
+# summary = "Incoming call*"
+# urgency = "critical"
+# override_pause_level = 100
+# script = "~/bin/ring.sh"
+
+# [[rule]]
+# name = "builds"
+# appname = "cargo"
+# summary = "*finished*"
+# type = "success"
+# title_format = "%a: %s"
