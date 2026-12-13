@@ -9,20 +9,16 @@ use crate::notification::{Incoming, Kind, Urgency};
 /// A color as red, green, blue and alpha.
 pub type Rgba = [u8; 4];
 
-/// Read `#rgb`, `#rrggbb` or `#rrggbbaa`.
+/// Read a CSS color: hex, `rgb()`, `hsl()`, `oklch()` and the rest of CSS Color 4, or a
+/// color name. Bare `H S% L%`, as shadcn/ui themes before Tailwind 4 write them, reads as
+/// `hsl(H S% L%)`.
 pub fn parse_color(text: &str) -> Option<Rgba> {
-    let hex = text.trim().strip_prefix('#')?;
-    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let byte = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16).ok();
-    let nibble = |index: usize| u8::from_str_radix(&hex[index..index + 1], 16).ok().map(|n| n * 17);
-    Some(match hex.len() {
-        3 => [nibble(0)?, nibble(1)?, nibble(2)?, 255],
-        6 => [byte(0)?, byte(2)?, byte(4)?, 255],
-        8 => [byte(0)?, byte(2)?, byte(4)?, byte(6)?],
-        _ => return None,
-    })
+    let text = text.trim();
+    let color = csscolorparser::parse(text).ok().or_else(|| {
+        let bare = !text.is_empty() && !text.contains(['(', '#']);
+        bare.then(|| csscolorparser::parse(&format!("hsl({text})")).ok()).flatten()
+    })?;
+    Some(color.to_rgba8())
 }
 
 /// Colors that replace the theme's for one notification.
@@ -199,9 +195,21 @@ mod tests {
         assert_eq!(parse_color("#fff"), Some([255, 255, 255, 255]));
         assert_eq!(parse_color("#1a2B3c"), Some([0x1a, 0x2b, 0x3c, 255]));
         assert_eq!(parse_color(" #1a2b3c80 "), Some([0x1a, 0x2b, 0x3c, 0x80]));
-        for invalid in ["", "fff", "#ff", "#gggggg", "#1234567", "red", "#ééé"] {
+        for invalid in ["", "#ff", "#gggggg", "#1234567", "#ééé", "hsl(1 2)"] {
             assert_eq!(parse_color(invalid), None, "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn colors_are_read_in_every_shadcn_format() {
+        // Catppuccin Mocha's base, as shadcn themes for Tailwind 3 write it.
+        assert_eq!(parse_color("240 21.05% 14.90%"), Some([0x1e, 0x1e, 0x2e, 255]));
+        assert_eq!(parse_color("hsl(240 21.05% 14.90%)"), Some([0x1e, 0x1e, 0x2e, 255]));
+        // shadcn/ui's neutral dark popover and border, as Tailwind 4 themes write them.
+        assert_eq!(parse_color("oklch(0.205 0 0)"), Some([0x17, 0x17, 0x17, 255]));
+        assert_eq!(parse_color("oklch(1 0 0 / 10%)"), Some([255, 255, 255, 0x1a]));
+        assert_eq!(parse_color("rgb(0 0 0 / 50%)"), Some([0, 0, 0, 0x80]));
+        assert_eq!(parse_color("red"), Some([255, 0, 0, 255]));
     }
 
     #[test]

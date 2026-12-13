@@ -7,12 +7,11 @@ use gpui::{
 };
 use x11rb::connection::Connection;
 
-use crate::config::{Config, ThemeName};
+use crate::config::Config;
 use crate::corner::Corner;
 use crate::daemon::Command;
 use crate::notification::Notification;
 use crate::struts::{self, Insets};
-use crate::theme::Theme;
 use crate::toaster::{self, Toaster};
 
 /// Open the toast window showing a first notification.
@@ -25,10 +24,7 @@ pub async fn open(
     commands: Sender<Command>,
 ) -> Option<WindowHandle<Toaster>> {
     let corner = config.corner;
-    let theme = match config.theme {
-        ThemeName::Dark => Theme::dark(),
-        ThemeName::Light => Theme::light(),
-    };
+    let theme = config.palette;
     let (options, font_family) = cx.update(|cx| {
         (options(cx, corner, config.margin), choose_font(cx, config.font.as_deref()))
     });

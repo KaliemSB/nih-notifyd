@@ -26,7 +26,10 @@ use crate::stack::{self, Geo, WIDTH};
 use crate::theme::Theme;
 
 const ANIMATION: Duration = Duration::from_millis(500);
+/// Corner radius of a toast, and of the image and buttons inside it, at shadcn/ui's default
+/// `--radius`. A theme's radius scales both.
 const RADIUS: f32 = 18.;
+const INNER_RADIUS: f32 = 8.;
 const PADDING: f32 = 16.;
 const CONTENT_GAP: f32 = 12.;
 const LINE_HEIGHT: f32 = 20.;
@@ -627,7 +630,7 @@ impl Toaster {
                 img(image.clone())
                     .flex_none()
                     .size(px(IMAGE_SIZE))
-                    .rounded(px(8.))
+                    .rounded(px(INNER_RADIUS * theme.radius_scale))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element(),
             ),
@@ -715,7 +718,7 @@ impl Toaster {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(px(INNER_RADIUS * theme.radius_scale))
                 .border_1()
                 .border_color(theme.button_border)
                 .bg(theme.button_bg)
@@ -755,7 +758,7 @@ impl Toaster {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            .rounded(px(INNER_RADIUS * theme.radius_scale))
             .child(svg().path("icons/x.svg").size_4().text_color(theme.muted_foreground))
             .when(interactive, |button| {
                 button
@@ -774,7 +777,7 @@ impl Toaster {
             .map(|toast| if self.corner.is_bottom() { toast.bottom(px(geo.y)) } else { toast.top(px(geo.y)) })
             .w(px(geo.w))
             .h(px(geo.h))
-            .rounded(px(RADIUS * scale))
+            .rounded(px(RADIUS * theme.radius_scale * scale))
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)

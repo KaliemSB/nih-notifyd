@@ -3,7 +3,7 @@
 //! See `config.example.toml` for every option. A missing file means defaults; a file
 //! that cannot be read is an error, so a typo never silently changes behavior.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use serde::Deserialize;
 use crate::corner::Corner;
 use crate::notification::{Incoming, Kind, Urgency};
 use crate::rules::{Colors, Filters, Modifiers, Pattern, Rule, parse_color};
+use crate::theme::Theme;
 use crate::struts::Insets;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -26,7 +27,9 @@ pub struct Config {
     pub corner: Corner,
     /// Distance kept between the stack and the screen's edges or bars.
     pub margin: Insets,
-    pub theme: ThemeName,
+    /// Colors and radius: the built-in dark or light theme, with the theme file and
+    /// `[colors]` laid over it.
+    pub palette: Theme,
     /// Font family for toast text; chosen automatically when unset.
     pub font: Option<String>,
     /// How many closed notifications are remembered.
@@ -47,7 +50,7 @@ impl Default for Config {
         Self {
             corner: Corner::default(),
             margin: Insets::uniform(16.),
-            theme: ThemeName::default(),
+            palette: Theme::dark(),
             font: None,
             history_length: 20,
             sticky_history: true,
@@ -57,6 +60,16 @@ impl Default for Config {
             urgency: Default::default(),
             rules: Vec::new(),
         }
+    }
+}
+
+/// A path from the configuration: `~/` is the home directory, and a relative path starts
+/// from the configuration file's directory.
+fn resolve_path(path: &str, directory: Option<&Path>) -> PathBuf {
+    let path = crate::script::expand_home(path);
+    match directory {
+        Some(directory) if path.is_relative() => directory.join(path),
+        _ => path,
     }
 }
 
@@ -73,13 +86,20 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_toml(&text).map_err(|error| format!("{}: {error}", path.display())),
+            Ok(text) => Self::from_toml_in(&text, path.parent())
+                .map_err(|error| format!("{}: {error}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(format!("{}: {error}", path.display())),
         }
     }
 
+    #[cfg(test)]
     pub fn from_toml(text: &str) -> Result<Self, String> {
+        Self::from_toml_in(text, None)
+    }
+
+    /// Read a configuration whose relative paths start from `directory`.
+    pub fn from_toml_in(text: &str, directory: Option<&Path>) -> Result<Self, String> {
         let file: File = toml::from_str(text).map_err(|error| error.to_string())?;
         let defaults = Self::default();
         let regex = file.regex.unwrap_or(false);
@@ -101,6 +121,26 @@ impl Config {
             Some("light") => ThemeName::Light,
             Some(other) => return Err(format!("theme: unknown theme {other:?}, expected dark or light")),
         };
+        let theme_css = match file.theme_file.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => {
+                let path = resolve_path(path, directory);
+                let css = std::fs::read_to_string(&path)
+                    .map_err(|error| format!("theme_file: {}: {error}", path.display()))?;
+                Some((path, css))
+            }
+            None => None,
+        };
+        let overrides: Vec<(String, String)> = file.colors.into_iter().collect();
+        let palette = Theme::resolve(
+            theme == ThemeName::Dark,
+            theme_css.as_ref().map(|(_, css)| css.as_str()),
+            &overrides,
+        )
+        // Mistakes in the theme file are reported by line, those in `[colors]` by name.
+        .map_err(|error| match &theme_css {
+            Some((path, _)) if error.starts_with("line ") => format!("theme_file: {}: {error}", path.display()),
+            _ => format!("colors.{error}"),
+        })?;
 
         let section = |entry: Option<Entry>, name: &str| -> Result<Modifiers, String> {
             let Some(entry) = entry else {
@@ -142,7 +182,7 @@ impl Config {
         Ok(Self {
             corner,
             margin,
-            theme,
+            palette,
             font: file.font.filter(|font| !font.is_empty()),
             history_length: file.history_length.unwrap_or(defaults.history_length),
             sticky_history: file.sticky_history.unwrap_or(defaults.sticky_history),
@@ -182,6 +222,9 @@ struct File {
     corner: Option<String>,
     margin: Option<MarginValue>,
     theme: Option<String>,
+    theme_file: Option<String>,
+    /// shadcn/ui variable names, without `--`, and their values.
+    colors: BTreeMap<String, String>,
     font: Option<String>,
     history_length: Option<usize>,
     sticky_history: Option<bool>,
@@ -310,7 +353,7 @@ impl Entry {
             text.as_deref()
                 .map(|text| {
                     parse_color(text).ok_or_else(|| {
-                        format!("{place}: {field}: {text:?} is not a color like #rrggbb or #rrggbbaa")
+                        format!("{place}: {field}: {text:?} is not a CSS color")
                     })
                 })
                 .transpose()
@@ -384,7 +427,7 @@ mod tests {
         let config = config("");
         assert_eq!(config.corner, Corner::BottomRight);
         assert_eq!(config.margin, Insets::uniform(16.));
-        assert_eq!(config.theme, ThemeName::Dark);
+        assert_eq!(config.palette, Theme::dark());
         assert_eq!(config.history_length, 20);
         assert!(config.sticky_history);
         assert_eq!((config.title_format.as_str(), config.body_format.as_str()), ("%s", "%b"));
@@ -406,11 +449,35 @@ mod tests {
         );
         assert_eq!(config.corner, Corner::TopLeft);
         assert_eq!(config.margin, Insets { top: 8., right: 24., bottom: 8., left: 24. });
-        assert_eq!(config.theme, ThemeName::Light);
+        assert_eq!(config.palette, Theme::resolve(false, None, &[]).unwrap());
         assert_eq!(config.font.as_deref(), Some("Inter"));
         assert_eq!(config.history_length, 5);
         assert!(!config.sticky_history);
         assert_eq!(config.body_format, "<i>%a</i>\n%b");
+    }
+
+    #[test]
+    fn theme_file_and_colors_change_the_palette() {
+        let directory = std::env::temp_dir().join(format!("nih-notifyd-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("mocha.css"), "--popover: 240 21.05% 14.90%; /* base */\n").unwrap();
+
+        // A relative path starts from the configuration's directory.
+        let themed = Config::from_toml_in("theme_file = \"mocha.css\"", Some(&directory)).unwrap();
+        let expected = Theme::resolve(true, Some("--popover: #1e1e2e;"), &[]).unwrap();
+        assert_eq!(themed.palette.popover, expected.popover);
+
+        let text = "theme_file = \"mocha.css\"\n[colors]\npopover = \"oklch(0.205 0 0)\"";
+        let overridden = Config::from_toml_in(text, Some(&directory)).unwrap();
+        assert_eq!(overridden.palette.popover, Theme::dark().popover);
+
+        std::fs::write(directory.join("broken.css"), "\n--border: nope;").unwrap();
+        let message = Config::from_toml_in("theme_file = \"broken.css\"", Some(&directory)).unwrap_err();
+        assert!(message.starts_with("theme_file: ") && message.ends_with("broken.css: line 2: \"nope\" is not a CSS color"), "{message}");
+        let message = Config::from_toml_in("theme_file = \"missing.css\"", Some(&directory)).unwrap_err();
+        assert!(message.starts_with("theme_file: "), "{message}");
+        assert!(error("[colors]\nborder = \"nope\"").starts_with("colors.border: "));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
@@ -428,7 +495,7 @@ mod tests {
         assert!(error("colour = 1").contains("unknown field"));
         assert!(error("[[rule]]\nappname = \"x\"").contains("needs a name"));
         assert!(error("[[rule]]\nname = \"a\"\n[[rule]]\nname = \"a\"").contains("another rule"));
-        assert!(error("[[rule]]\nname = \"a\"\nbackground = \"red\"").starts_with("rule \"a\": background:"));
+        assert!(error("[[rule]]\nname = \"a\"\nbackground = \"rouge\"").starts_with("rule \"a\": background:"));
         assert!(error("[[rule]]\nname = \"a\"\ntimeout = -1").starts_with("rule \"a\": timeout:"));
         assert!(error("[[rule]]\nname = \"a\"\ntype = \"shiny\"").starts_with("rule \"a\": type:"));
         assert!(error("[[rule]]\nname = \"a\"\nmsg_urgency = \"high\"").starts_with("rule \"a\": msg_urgency:"));

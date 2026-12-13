@@ -44,7 +44,7 @@ pub fn run(script: &str, notification: &Notification) {
 }
 
 /// `~/bin/notify.sh` means a file in the home directory.
-fn expand_home(path: &str) -> PathBuf {
+pub fn expand_home(path: &str) -> PathBuf {
     match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
         _ => PathBuf::from(path),

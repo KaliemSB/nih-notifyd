@@ -15,8 +15,32 @@ margin = 16
 # margin = [16, 24]        # vertical, horizontal
 # margin = [8, 16, 40, 16] # top, right, bottom, left
 
-# dark or light.
+# dark or light: the built-in theme, shadcn/ui's neutral one, and which block of a theme
+# file applies.
 theme = "dark"
+
+# Any shadcn/ui theme: a CSS file of the variables shadcn/ui themes are made of, as you
+# would paste into globals.css. Variables can be bare or inside `:root { }` (light) and
+# `.dark { }` (dark, on top of :root); bare ones apply in both. Colors can be written in
+# any CSS format, including the Tailwind 3 style `240 10% 4%` and Tailwind 4's oklch().
+# Variables the toast does not use (charts, sidebar, fonts) are ignored.
+# `~/` is your home directory; a relative path starts from this file's directory.
+# theme_file = "~/.config/nih-notifyd/theme.css"
+
+# Single variables, laid over the built-in theme and the theme file. The toast uses:
+#   popover              toast background
+#   popover-foreground   title, status icons
+#   muted-foreground     description, close button
+#   border               toast border
+#   input, background    action button border and fill (dark: input; light: border, background)
+#   accent               button hover
+#   muted, primary       progress bar track and fill
+#   destructive          error icon
+#   radius               corner radius, as 0.625rem or 10px; 0 for square corners
+# [colors]
+# popover = "#1e1e2e"
+# primary = "oklch(0.72 0.19 300)"
+# radius = "0.5rem"
 
 # Font family for all toast text. Unset: Geist if installed (or its Nerd Font build,
 # GeistMono Nerd Font Propo, then GeistMono Nerd Font), then the system UI font if it has
@@ -81,7 +105,8 @@ always_run_script = false
 #   urgency            low, normal or critical
 #   type               status icon: success, info, warning, error or loading
 #   background, foreground, frame_color, highlight
-#                      colors as #rrggbb or #rrggbbaa; highlight is the progress bar
+#                      any CSS color (#rrggbb, hsl(), oklch(), ...); highlight is the
+#                      progress bar
 #   title_format, body_format
 #   new_icon           icon name or path that replaces the notification's
 #   default_icon       icon name or path used when it has none

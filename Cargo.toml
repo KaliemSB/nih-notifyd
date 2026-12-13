@@ -21,6 +21,8 @@ toml = "0.8"
 regex = "1"
 async-signal = "0.2"
 futures-lite = "2"
+cssparser = "0.38"
+csscolorparser = "0.9"
 
 [profile.release]
 lto = "thin"
