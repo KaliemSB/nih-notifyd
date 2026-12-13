@@ -119,6 +119,8 @@ fn demo_notifications() -> Vec<Notification> {
         default_action: false,
         kind: None,
         image: None,
+        progress: None,
+        stack_tag: None,
         timeout: None,
     };
     let action = |key: &str, label: &str| Action { key: key.into(), label: label.into() };
@@ -142,7 +144,7 @@ fn demo_notifications() -> Vec<Notification> {
             actions: vec![action("decline", "Decline"), action("answer", "Answer")],
             ..base(3, "Incoming call", Some("Ada Lovelace"))
         },
-        Notification { kind: Some(Kind::Loading), ..base(4, "Uploading…", None) },
+        Notification { kind: Some(Kind::Loading), progress: Some(62), ..base(4, "Uploading…", None) },
         Notification { kind: Some(Kind::Error), ..base(5, "Battery low", None) },
     ]
 }

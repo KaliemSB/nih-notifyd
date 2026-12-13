@@ -43,7 +43,7 @@ impl Server {
     #[allow(clippy::too_many_arguments)]
     async fn notify(
         &mut self,
-        _app_name: &str,
+        app_name: &str,
         replaces_id: u32,
         app_icon: &str,
         summary: &str,
@@ -59,8 +59,16 @@ impl Server {
             self.next_id = self.next_id.checked_add(1).unwrap_or(1);
             self.next_id
         };
-        let notification =
-            Notification::from_dbus(id, app_icon, summary, body, &actions, &hints, expire_timeout);
+        let notification = Notification::from_dbus(
+            id,
+            app_name,
+            app_icon,
+            summary,
+            body,
+            &actions,
+            &hints,
+            expire_timeout,
+        );
         self.requests.send(Request::Notify(notification)).await.ok();
         id
     }

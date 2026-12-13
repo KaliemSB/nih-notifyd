@@ -11,8 +11,12 @@ use crate::markup;
 
 /// Auto-dismiss delay when the sender leaves it up to the server.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Hint selecting a status icon: `success`, `info`, `warning`, `error` or `loading`.
+/// Vendor hint selecting a status icon: `success`, `info`, `warning`, `error` or `loading`.
 const KIND_HINT: &str = "x-shadunst-type";
+/// Hints naming a stack tag, as accepted by dunst. Volume and brightness scripts written
+/// for dunst or Ubuntu's notify-osd use these to update one notification in place.
+const STACK_TAG_HINTS: [&str; 4] =
+    ["x-dunst-stack-tag", "x-canonical-private-synchronous", "private-synchronous", "synchronous"];
 /// Largest accepted side of an `image-data` image, in pixels.
 const MAX_IMAGE_SIDE: i32 = 4096;
 /// Pixel size asked of the icon theme; toasts show images at 40px, doubled for HiDPI.
@@ -37,6 +41,28 @@ impl Kind {
             "error" => Self::Error,
             "loading" => Self::Loading,
             _ => return None,
+        })
+    }
+
+    /// Notifications carry no status type. Senders that know about shadunst name one
+    /// with the `x-shadunst-type` hint. For all others, derive one from what the
+    /// specification does define: the `category` hint first, since it is more specific,
+    /// then urgency.
+    fn infer(hint: Option<&str>, category: Option<&str>, urgency: Option<u8>) -> Option<Self> {
+        if let Some(kind) = hint.and_then(Self::parse) {
+            return Some(kind);
+        }
+        let from_category = category.and_then(|category| match category {
+            "transfer.complete" => Some(Self::Success),
+            "transfer" => Some(Self::Loading),
+            "network.disconnected" | "device.removed" => Some(Self::Warning),
+            _ if category.ends_with(".error") => Some(Self::Error),
+            _ => None,
+        });
+        from_category.or(match urgency {
+            Some(0) => Some(Self::Info),
+            Some(2) => Some(Self::Error),
+            _ => None,
         })
     }
 }
@@ -66,14 +92,20 @@ pub struct Notification {
     pub default_action: bool,
     pub kind: Option<Kind>,
     pub image: Option<Image>,
+    /// Percentage from the `value` hint, shown as a progress bar.
+    pub progress: Option<u8>,
+    /// Sending application and tag. A notification replaces the one shown with the same pair.
+    pub stack_tag: Option<(String, String)>,
     /// `None` keeps the notification until it is closed.
     pub timeout: Option<Duration>,
 }
 
 impl Notification {
     /// Build from the arguments of `org.freedesktop.Notifications.Notify`.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_dbus(
         id: u32,
+        app_name: &str,
         app_icon: &str,
         summary: &str,
         body: &str,
@@ -81,7 +113,19 @@ impl Notification {
         hints: &HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> Self {
-        let critical = hints.get("urgency").and_then(|v| u8::try_from(v).ok()) == Some(2);
+        let text = |key: &str| hints.get(key).and_then(|v| <&str>::try_from(v).ok());
+        let urgency = hints.get("urgency").and_then(|v| u8::try_from(v).ok());
+        let critical = urgency == Some(2);
+
+        // Senders disagree on whether `value` is signed.
+        let progress = hints.get("value").and_then(|v| {
+            i32::try_from(v).ok().or_else(|| u32::try_from(v).ok().map(|value| value.min(100) as i32))
+        });
+        let stack_tag = STACK_TAG_HINTS
+            .iter()
+            .find_map(|hint| text(hint))
+            .filter(|tag| !tag.is_empty())
+            .map(|tag| (app_name.to_string(), tag.to_string()));
 
         // Actions arrive as a flat list of alternating keys and labels.
         let mut default_action = false;
@@ -94,11 +138,7 @@ impl Notification {
             }
         }
 
-        let kind = hints
-            .get(KIND_HINT)
-            .and_then(|v| <&str>::try_from(v).ok())
-            .and_then(Kind::parse)
-            .or(critical.then_some(Kind::Error));
+        let kind = Kind::infer(text(KIND_HINT), text("category"), urgency);
 
         let timeout = match expire_timeout {
             0 => None,
@@ -116,6 +156,8 @@ impl Notification {
             default_action,
             kind,
             image: image(app_icon, hints),
+            progress: progress.map(|value| value.clamp(0, 100) as u8),
+            stack_tag,
             timeout,
         }
     }
@@ -237,7 +279,7 @@ mod tests {
 
     fn notify(actions: &[&str], hints: &HashMap<String, OwnedValue>, expire: i32) -> Notification {
         let actions: Vec<String> = actions.iter().map(|s| s.to_string()).collect();
-        Notification::from_dbus(7, "", "Title", "<b>Body</b>", &actions, hints, expire)
+        Notification::from_dbus(7, "app", "", "Title", "<b>Body</b>", &actions, hints, expire)
     }
 
     #[test]
@@ -259,12 +301,48 @@ mod tests {
     }
 
     #[test]
-    fn kind_comes_from_the_hint_or_critical_urgency() {
-        let critical = hints(vec![("urgency", Value::U8(2))]);
-        let success = hints(vec![("urgency", Value::U8(2)), (KIND_HINT, Value::from("success"))]);
-        assert_eq!(notify(&[], &HashMap::new(), -1).kind, None);
-        assert_eq!(notify(&[], &critical, -1).kind, Some(Kind::Error));
-        assert_eq!(notify(&[], &success, -1).kind, Some(Kind::Success));
+    fn kind_is_inferred_from_category_then_urgency() {
+        let kind = |entries| notify(&[], &hints(entries), -1).kind;
+        let category = |name: &'static str| ("category", Value::from(name));
+        assert_eq!(kind(vec![]), None);
+        assert_eq!(kind(vec![("urgency", Value::U8(1))]), None);
+        assert_eq!(kind(vec![("urgency", Value::U8(0))]), Some(Kind::Info));
+        assert_eq!(kind(vec![("urgency", Value::U8(2))]), Some(Kind::Error));
+        assert_eq!(kind(vec![category("transfer")]), Some(Kind::Loading));
+        assert_eq!(kind(vec![category("transfer.complete")]), Some(Kind::Success));
+        assert_eq!(kind(vec![category("network.disconnected")]), Some(Kind::Warning));
+        assert_eq!(kind(vec![category("device.error")]), Some(Kind::Error));
+        assert_eq!(kind(vec![category("im.received")]), None);
+        // The category says more than the urgency does.
+        let done = vec![("urgency", Value::U8(2)), category("transfer.complete")];
+        assert_eq!(kind(done), Some(Kind::Success));
+        // An explicit type beats anything inferred; an unknown one is ignored.
+        let explicit = vec![category("device.error"), (KIND_HINT, Value::from("warning"))];
+        assert_eq!(kind(explicit), Some(Kind::Warning));
+        let unknown = vec![category("device.error"), (KIND_HINT, Value::from("sparkly"))];
+        assert_eq!(kind(unknown), Some(Kind::Error));
+    }
+
+    #[test]
+    fn stack_tag_is_read_from_any_known_hint_and_scoped_to_the_app() {
+        for hint in STACK_TAG_HINTS {
+            let n = notify(&[], &hints(vec![(hint, Value::from("volume"))]), -1);
+            assert_eq!(n.stack_tag, Some(("app".to_string(), "volume".to_string())));
+        }
+        assert_eq!(notify(&[], &HashMap::new(), -1).stack_tag, None);
+        let empty = hints(vec![("x-dunst-stack-tag", Value::from(""))]);
+        assert_eq!(notify(&[], &empty, -1).stack_tag, None);
+    }
+
+    #[test]
+    fn progress_accepts_signed_and_unsigned_values_and_is_clamped() {
+        let progress = |value| notify(&[], &hints(vec![("value", value)]), -1).progress;
+        assert_eq!(progress(Value::I32(42)), Some(42));
+        assert_eq!(progress(Value::U32(42)), Some(42));
+        assert_eq!(progress(Value::I32(-5)), Some(0));
+        assert_eq!(progress(Value::I32(250)), Some(100));
+        assert_eq!(progress(Value::U32(u32::MAX)), Some(100));
+        assert_eq!(notify(&[], &HashMap::new(), -1).progress, None);
     }
 
     #[test]

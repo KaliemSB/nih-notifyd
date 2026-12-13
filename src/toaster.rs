@@ -9,7 +9,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, DispatchPhase, FontWeight, Hsla,
     ImageSource, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
     ObjectFit, Pixels, Point, RenderImage, SharedString, TextRun, Transformation, Window, canvas,
-    div, hsla, img, percentage, point, prelude::*, px, size, svg,
+    div, hsla, img, percentage, point, prelude::*, px, relative, size, svg,
 };
 
 use smallvec::{SmallVec, smallvec};
@@ -29,6 +29,10 @@ const BUTTON_TEXT_SIZE: f32 = 13.;
 const BUTTON_HEIGHT: f32 = 28.;
 const BUTTON_PADDING_X: f32 = 10.;
 const DESCRIPTION_MAX_LINES: usize = 4;
+/// Vertical gap between title, description and progress bar (`gap_1`).
+const TEXT_GAP: f32 = 4.;
+const PROGRESS_HEIGHT: f32 = 4.;
+const PROGRESS_MARGIN: f32 = 4.;
 const ICON_SIZE: f32 = 16.;
 const IMAGE_SIZE: f32 = 40.;
 
@@ -47,6 +51,10 @@ struct ToastSpec {
     default_action: bool,
     kind: Option<Kind>,
     image: Option<ImageSource>,
+    /// Percentage shown as a progress bar under the text.
+    progress: Option<u8>,
+    /// Sending application and tag; a new toast with the same pair replaces this one.
+    stack_tag: Option<(String, String)>,
     /// `None` keeps the toast until it is closed.
     timeout: Option<Duration>,
 }
@@ -72,6 +80,8 @@ impl From<Notification> for ToastSpec {
             default_action: notification.default_action,
             kind: notification.kind,
             image,
+            progress: notification.progress,
+            stack_tag: notification.stack_tag,
             timeout: notification.timeout,
         }
     }
@@ -217,7 +227,27 @@ impl Toaster {
             .collect();
         let height = natural_height(&spec, &action_widths, window);
 
-        if let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id && !t.closing) {
+        // A notification replaces the toast with its id, or else the one with its stack tag.
+        let replaced = self
+            .toasts
+            .iter()
+            .position(|t| t.id == id && !t.closing)
+            .or_else(|| {
+                let tag = spec.stack_tag.as_ref()?;
+                self.toasts.iter().position(|t| !t.closing && t.spec.stack_tag.as_ref() == Some(tag))
+            });
+
+        if let Some(index) = replaced {
+            let toast = &mut self.toasts[index];
+            if toast.id != id {
+                // Replaced through its stack tag: the old notification is over, the toast
+                // carries on under the new id. dunst reports these as expired too.
+                self.events.try_send(Event::Closed { id: toast.id, reason: CloseReason::Expired }).ok();
+                if let Some(swipe) = self.swipe.as_mut().filter(|swipe| swipe.id == toast.id) {
+                    swipe.id = id;
+                }
+                toast.id = id;
+            }
             // Replacing keeps the toast's place in the stack and restarts its countdown.
             toast.remaining = spec.timeout;
             toast.deadline = None;
@@ -469,6 +499,23 @@ impl Toaster {
                     .text_color(theme.muted_foreground)
                     .line_clamp(DESCRIPTION_MAX_LINES)
                     .child(description)
+            }))
+            .children(toast.spec.progress.map(|percent| {
+                // shadcn Progress: a muted track with a primary indicator.
+                div()
+                    .mt(px(PROGRESS_MARGIN))
+                    .h(px(PROGRESS_HEIGHT))
+                    .w_full()
+                    .rounded_full()
+                    .bg(theme.muted)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(percent as f32 / 100.))
+                            .rounded_full()
+                            .bg(theme.primary),
+                    )
             }));
 
         let actions = toast.spec.actions.iter().zip(&toast.action_widths).map(|(action, &width)| {
@@ -686,7 +733,10 @@ fn natural_height(spec: &ToastSpec, action_widths: &[f32], window: &Window) -> f
             Some(text_width),
             Some(DESCRIPTION_MAX_LINES),
         );
-        text_height += 4. + lines as f32 * LINE_HEIGHT;
+        text_height += TEXT_GAP + lines as f32 * LINE_HEIGHT;
+    }
+    if spec.progress.is_some() {
+        text_height += TEXT_GAP + PROGRESS_MARGIN + PROGRESS_HEIGHT;
     }
     let leading_height = if spec.image.is_some() { IMAGE_SIZE } else { 0. };
     2. * PADDING + text_height.max(BUTTON_HEIGHT).max(leading_height)
