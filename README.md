@@ -51,7 +51,8 @@ It implements the
 - **A GPU with Vulkan.** GPUI renders on the GPU.
 - **A font with real bold and italic faces.** GPUI treats a variable font as a single
   weight. [Geist](https://github.com/vercel/geist-font) (static files, not the variable
-  one) is what shadcn/ui uses and what this was built with; Inter and others work too.
+  one) is what shadcn/ui uses and what this was built with, and is picked first when
+  installed. GeistMono Nerd Font also works; Inter and others work too.
 
 ## Build
 

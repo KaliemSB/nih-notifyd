@@ -18,9 +18,10 @@ margin = 16
 # dark or light.
 theme = "dark"
 
-# Font family for all toast text. Unset: the system UI font if it has real bold and
-# italic faces, otherwise the first installed of Geist, Inter, Noto Sans, Cantarell,
-# DejaVu Sans, Liberation Sans.
+# Font family for all toast text. Unset: Geist if installed (or its Nerd Font build,
+# GeistMono Nerd Font Propo, then GeistMono Nerd Font), then the system UI font if it has
+# real bold and italic faces, otherwise the first installed of Inter, Noto Sans,
+# Cantarell, DejaVu Sans, Liberation Sans.
 # font = "Geist"
 
 # How many closed notifications `nih-notifyctl history` remembers. 0 keeps none.

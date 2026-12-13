@@ -91,16 +91,18 @@ fn options(cx: &App, corner: Corner, margin: Insets) -> Option<WindowOptions> {
     })
 }
 
-/// Pick the font for toast text: the configured one if installed, otherwise the system UI
-/// font, unless it cannot render bold and italic.
+/// Pick the font for toast text: the configured one if installed, otherwise Geist (the
+/// shadcn/ui typeface, or its Nerd Font build), otherwise the system UI font, unless it
+/// cannot render bold and italic.
 ///
 /// GPUI sees a variable font as a single face per file, so a family shipped that way
 /// (Adwaita Sans, for one) draws bold text at regular weight. In that case fall back to the
 /// first installed family that has separate bold and italic faces.
 fn choose_font(cx: &App, configured: Option<&str>) -> SharedString {
     const SYSTEM: &str = ".SystemUIFont";
-    const FALLBACKS: [&str; 6] =
-        ["Geist", "Inter", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"];
+    /// Nerd Fonts only patches Geist Mono; its Propo build has proportional spacing.
+    const PREFERRED: [&str; 3] = ["Geist", "GeistMono Nerd Font Propo", "GeistMono Nerd Font"];
+    const FALLBACKS: [&str; 5] = ["Inter", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"];
 
     let text_system = cx.text_system();
     let installed = text_system.all_font_names();
@@ -118,12 +120,12 @@ fn choose_font(cx: &App, configured: Option<&str>) -> SharedString {
         let regular = text_system.resolve_font(&regular);
         regular != text_system.resolve_font(&bold) && regular != text_system.resolve_font(&italic)
     };
+    let usable = |family: &&str| installed.iter().any(|name| name == family) && has_styles(family);
+    if let Some(family) = PREFERRED.into_iter().find(usable) {
+        return family.into();
+    }
     if has_styles(SYSTEM) {
         return SYSTEM.into();
     }
-    FALLBACKS
-        .into_iter()
-        .find(|family| installed.iter().any(|name| name == family) && has_styles(family))
-        .unwrap_or(SYSTEM)
-        .into()
+    FALLBACKS.into_iter().find(usable).unwrap_or(SYSTEM).into()
 }
