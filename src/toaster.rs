@@ -1,22 +1,23 @@
 //! The toast window: a stack of shadcn-styled toasts with hover-to-expand,
 //! auto-dismiss, a close button and action buttons.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Context, DispatchPhase, FontWeight,
+    Animation, AnimationExt, AnyElement, BoxShadow, Context, DispatchPhase, FontStyle, FontWeight,
     HighlightStyle, Hsla, ImageSource, InteractiveText, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
     ObjectFit, Pixels, Point, RenderImage, SharedString, StyledText, TextRun, Transformation,
     UnderlineStyle, Window, canvas,
-    div, hsla, img, percentage, point, prelude::*, px, relative, size, svg,
+    div, font, hsla, img, percentage, point, prelude::*, px, relative, size, svg,
 };
 
 use smallvec::{SmallVec, smallvec};
 
 use crate::dbus::{CloseReason, Event, Request};
-use crate::markup::Link;
+use crate::markup::{Link, Style, StyleRun};
 use crate::notification::{Image, Kind, Notification};
 use crate::stack::{self, Geo, WIDTH};
 use crate::theme::Theme;
@@ -48,6 +49,8 @@ struct ToastAction {
 struct ToastSpec {
     title: SharedString,
     description: Option<SharedString>,
+    /// Bold, italic and underlined ranges of the description.
+    styles: Vec<StyleRun>,
     /// Clickable ranges of the description.
     links: Vec<Link>,
     actions: Vec<ToastAction>,
@@ -76,6 +79,7 @@ impl From<Notification> for ToastSpec {
         Self {
             title: notification.summary.into(),
             description: notification.body.map(Into::into),
+            styles: notification.styles,
             links: notification.links,
             actions: notification
                 .actions
@@ -197,6 +201,8 @@ pub struct Toaster {
     toasts: Vec<Toast>,
     expanded: bool,
     theme: Theme,
+    /// Font of all toast text. Measuring and drawing must agree on it.
+    font_family: SharedString,
     swipe: Option<Swipe>,
     /// Toast whose description has a link under the pointer.
     hovered_link: Option<u32>,
@@ -206,11 +212,12 @@ pub struct Toaster {
 }
 
 impl Toaster {
-    pub fn new(theme: Theme, events: Sender<Event>) -> Self {
+    pub fn new(theme: Theme, font_family: SharedString, events: Sender<Event>) -> Self {
         Self {
             toasts: Vec::new(),
             expanded: false,
             theme,
+            font_family,
             swipe: None,
             hovered_link: None,
             window_height: 1.,
@@ -235,12 +242,18 @@ impl Toaster {
             .actions
             .iter()
             .map(|action| {
-                let (_, width) =
-                    measure(window, &action.label, BUTTON_TEXT_SIZE, FontWeight::MEDIUM, None, None);
+                let text = Measured {
+                    text: &action.label,
+                    font_family: &self.font_family,
+                    font_size: BUTTON_TEXT_SIZE,
+                    weight: FontWeight::MEDIUM,
+                    styles: &[],
+                };
+                let (_, width) = text.measure(window, None, None);
                 width.ceil() + 2. * BUTTON_PADDING_X + 2.
             })
             .collect();
-        let height = natural_height(&spec, &action_widths, window);
+        let height = natural_height(&spec, &action_widths, &self.font_family, window);
 
         // A notification replaces the toast with its id, or else the one with its stack tag.
         let replaced = self
@@ -513,24 +526,17 @@ impl Toaster {
             .children(toast.spec.description.clone().map(|description| {
                 let paragraph =
                     div().text_color(theme.muted_foreground).line_clamp(DESCRIPTION_MAX_LINES);
-                if toast.spec.links.is_empty() || !interactive {
+                let highlights = description_highlights(&toast.spec, theme);
+                if highlights.is_empty() {
                     return paragraph.child(description);
                 }
+                let text = StyledText::new(description).with_highlights(highlights);
+                if toast.spec.links.is_empty() || !interactive {
+                    return paragraph.child(text);
+                }
 
-                // shadcn links: foreground color, underlined.
-                let link_style = HighlightStyle {
-                    color: Some(theme.popover_foreground),
-                    underline: Some(UnderlineStyle {
-                        thickness: px(1.),
-                        color: Some(theme.popover_foreground),
-                        wavy: false,
-                    }),
-                    ..Default::default()
-                };
                 let ranges: Vec<_> = toast.spec.links.iter().map(|link| link.range.clone()).collect();
                 let urls: Vec<_> = toast.spec.links.iter().map(|link| link.url.clone()).collect();
-                let text = StyledText::new(description)
-                    .with_highlights(ranges.iter().map(|range| (range.clone(), link_style)));
                 let this = cx.entity();
                 paragraph.child(
                         InteractiveText::new(("description", id as u64), text)
@@ -723,7 +729,7 @@ impl Render for Toaster {
         .absolute()
         .size_0();
 
-        div().size_full().child(pointer_watcher).child(
+        div().size_full().font_family(self.font_family.clone()).child(pointer_watcher).child(
             div()
                 .id("stack")
                 .absolute()
@@ -772,21 +778,26 @@ fn shadow_lg() -> Vec<BoxShadow> {
     ]
 }
 
-fn natural_height(spec: &ToastSpec, action_widths: &[f32], window: &Window) -> f32 {
+fn natural_height(
+    spec: &ToastSpec,
+    action_widths: &[f32],
+    font_family: &SharedString,
+    window: &Window,
+) -> f32 {
     let buttons: f32 = action_widths.iter().map(|width| width + CONTENT_GAP).sum::<f32>()
         + BUTTON_HEIGHT
         + CONTENT_GAP;
     let text_width = WIDTH - 2. * PADDING - buttons - spec.leading_width();
     let mut text_height = LINE_HEIGHT;
     if let Some(description) = &spec.description {
-        let (lines, _) = measure(
-            window,
-            description,
-            TEXT_SIZE,
-            FontWeight::NORMAL,
-            Some(text_width),
-            Some(DESCRIPTION_MAX_LINES),
-        );
+        let text = Measured {
+            text: description,
+            font_family,
+            font_size: TEXT_SIZE,
+            weight: FontWeight::NORMAL,
+            styles: &spec.styles,
+        };
+        let (lines, _) = text.measure(window, Some(text_width), Some(DESCRIPTION_MAX_LINES));
         text_height += TEXT_GAP + lines as f32 * LINE_HEIGHT;
     }
     if spec.progress.is_some() {
@@ -818,35 +829,95 @@ fn kind_icon(kind: Kind, id: u32, theme: &Theme) -> AnyElement {
     }
 }
 
-/// Number of lines and widest unwrapped line of `text`.
-fn measure(
-    window: &Window,
-    text: &SharedString,
+/// Split `0..length` at every start and end of `ranges`, so that each piece lies entirely
+/// inside or outside of each range. Pieces are in order and cover the whole length.
+fn pieces<'a>(length: usize, ranges: impl Iterator<Item = &'a Range<usize>>) -> Vec<Range<usize>> {
+    let mut bounds: Vec<usize> = ranges.flat_map(|range| [range.start, range.end]).collect();
+    bounds.extend([0, length]);
+    bounds.retain(|&bound| bound <= length);
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds.windows(2).map(|pair| pair[0]..pair[1]).collect()
+}
+
+fn style_at(styles: &[StyleRun], position: usize) -> Style {
+    styles.iter().find(|run| run.range.contains(&position)).map(|run| run.style).unwrap_or_default()
+}
+
+/// How the description's bold, italic, underlined and linked ranges are drawn.
+fn description_highlights(spec: &ToastSpec, theme: &Theme) -> Vec<(Range<usize>, HighlightStyle)> {
+    let length = spec.description.as_ref().map_or(0, |description| description.len());
+    let ranges = spec.styles.iter().map(|run| &run.range).chain(spec.links.iter().map(|link| &link.range));
+    pieces(length, ranges)
+        .into_iter()
+        .filter_map(|piece| {
+            let style = style_at(&spec.styles, piece.start);
+            let linked = spec.links.iter().any(|link| link.range.contains(&piece.start));
+            if style == Style::default() && !linked {
+                return None;
+            }
+            // shadcn links: foreground color, underlined.
+            let color = if linked { theme.popover_foreground } else { theme.muted_foreground };
+            let highlight = HighlightStyle {
+                color: linked.then_some(color),
+                font_weight: style.bold.then_some(FontWeight::BOLD),
+                font_style: style.italic.then_some(FontStyle::Italic),
+                underline: (style.underline || linked).then_some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                    wavy: false,
+                }),
+                ..Default::default()
+            };
+            Some((piece, highlight))
+        })
+        .collect()
+}
+
+/// Text to be measured the way it will be drawn.
+struct Measured<'a> {
+    text: &'a SharedString,
+    font_family: &'a SharedString,
     font_size: f32,
     weight: FontWeight,
-    wrap_width: Option<f32>,
-    max_lines: Option<usize>,
-) -> (usize, f32) {
-    let mut font = window.text_style().font();
-    font.weight = weight;
-    let run = TextRun {
-        len: text.len(),
-        font,
-        color: Hsla::default(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let Ok(lines) = window.text_system().shape_text(
-        text.clone(),
-        px(font_size),
-        &[run],
-        wrap_width.map(px),
-        max_lines,
-    ) else {
-        return (1, 0.);
-    };
-    let count: usize = lines.iter().map(|line| line.wrap_boundaries.len() + 1).sum();
-    let width = lines.iter().map(|line| f32::from(line.unwrapped_layout.width)).fold(0., f32::max);
-    (max_lines.map_or(count, |max| count.min(max)).max(1), width)
+    /// Bold and italic ranges are wider and can move where lines wrap.
+    styles: &'a [StyleRun],
+}
+
+impl Measured<'_> {
+    /// Number of lines and widest unwrapped line.
+    fn measure(&self, window: &Window, wrap_width: Option<f32>, max_lines: Option<usize>) -> (usize, f32) {
+        let runs: Vec<TextRun> = pieces(self.text.len(), self.styles.iter().map(|run| &run.range))
+            .into_iter()
+            .map(|piece| {
+                let style = style_at(self.styles, piece.start);
+                let mut font = font(self.font_family.clone());
+                font.weight = if style.bold { FontWeight::BOLD } else { self.weight };
+                if style.italic {
+                    font.style = FontStyle::Italic;
+                }
+                TextRun {
+                    len: piece.len(),
+                    font,
+                    color: Hsla::default(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }
+            })
+            .collect();
+        let Ok(lines) = window.text_system().shape_text(
+            self.text.clone(),
+            px(self.font_size),
+            &runs,
+            wrap_width.map(px),
+            max_lines,
+        ) else {
+            return (1, 0.);
+        };
+        let count: usize = lines.iter().map(|line| line.wrap_boundaries.len() + 1).sum();
+        let width =
+            lines.iter().map(|line| f32::from(line.unwrapped_layout.width)).fold(0., f32::max);
+        (max_lines.map_or(count, |max| count.min(max)).max(1), width)
+    }
 }

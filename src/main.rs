@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use async_channel::Sender;
 use gpui::{
-    App, AssetSource, AsyncApp, Bounds, QuitMode, SharedString, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, point, prelude::*, px, size,
+    App, AssetSource, AsyncApp, Bounds, Font, FontStyle, FontWeight, QuitMode, SharedString,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, font, point,
+    prelude::*, px, size,
 };
 use gpui_platform::application;
 use x11rb::protocol::xproto::ConnectionExt;
@@ -86,11 +87,49 @@ fn window_options(cx: &App) -> Option<WindowOptions> {
     })
 }
 
+/// Pick the font for toast text: `SHADUNST_FONT` if set, otherwise the system UI font,
+/// unless it cannot render bold and italic.
+///
+/// GPUI sees a variable font as a single face per file, so a family shipped that way
+/// (Adwaita Sans, for one) draws bold text at regular weight. In that case fall back to the
+/// first installed family that has separate bold and italic faces.
+fn choose_font(cx: &App) -> SharedString {
+    const SYSTEM: &str = ".SystemUIFont";
+    const FALLBACKS: [&str; 6] =
+        ["Inter", "Geist", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"];
+
+    let text_system = cx.text_system();
+    let installed = text_system.all_font_names();
+    if let Ok(family) = std::env::var("SHADUNST_FONT") {
+        if installed.contains(&family) {
+            return family.into();
+        }
+        eprintln!("shadunst: font {family:?} is not installed, using the default");
+    }
+
+    let has_styles = |family: &str| {
+        let regular = font(family.to_string());
+        let bold = Font { weight: FontWeight::BOLD, ..regular.clone() };
+        let italic = Font { style: FontStyle::Italic, ..regular.clone() };
+        let regular = text_system.resolve_font(&regular);
+        regular != text_system.resolve_font(&bold) && regular != text_system.resolve_font(&italic)
+    };
+    if has_styles(SYSTEM) {
+        return SYSTEM.into();
+    }
+    FALLBACKS
+        .into_iter()
+        .find(|family| installed.iter().any(|name| name == family) && has_styles(family))
+        .unwrap_or(SYSTEM)
+        .into()
+}
+
 /// Open the toast window showing a first notification.
 async fn open_window(
     cx: &mut AsyncApp,
     notification: Notification,
     theme: Theme,
+    font_family: SharedString,
     events: Sender<Event>,
 ) -> Option<WindowHandle<Toaster>> {
     let Some(options) = cx.update(|cx| window_options(cx)) else {
@@ -100,7 +139,7 @@ async fn open_window(
     let opened = cx
         .open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut toaster = Toaster::new(theme, events);
+                let mut toaster = Toaster::new(theme, font_family, events);
                 toaster.add(notification, window, cx);
                 toaster
             })
@@ -115,6 +154,7 @@ fn demo_notifications() -> Vec<Notification> {
         id,
         summary: summary.into(),
         body: body.map(Into::into),
+        styles: Vec::new(),
         links: Vec::new(),
         actions: Vec::new(),
         default_action: false,
@@ -194,6 +234,8 @@ fn main() {
                 .detach();
         }
 
+        let font_family = choose_font(cx);
+
         // The window only exists while there are toasts; it closes itself when the last one goes.
         cx.spawn(async move |cx| {
             let mut window: Option<WindowHandle<Toaster>> = None;
@@ -211,7 +253,8 @@ fn main() {
                 }
                 // Closing a notification that is no longer shown needs no window.
                 if let Some(Request::Notify(notification)) = request {
-                    window = open_window(cx, notification, theme, events.clone()).await;
+                    window =
+                        open_window(cx, notification, theme, font_family.clone(), events.clone()).await;
                 }
             }
         })

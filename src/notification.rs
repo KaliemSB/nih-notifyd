@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use zbus::zvariant::OwnedValue;
 
-use crate::markup::{self, Link};
+use crate::markup::{self, Link, StyleRun};
 
 /// Auto-dismiss delay when the sender leaves it up to the server.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,6 +86,8 @@ pub struct Notification {
     pub id: u32,
     pub summary: String,
     pub body: Option<String>,
+    /// Bold, italic and underlined ranges of the body.
+    pub styles: Vec<StyleRun>,
     /// Clickable ranges of the body.
     pub links: Vec<Link>,
     /// Actions shown as buttons.
@@ -149,16 +151,31 @@ impl Notification {
             _ => (!critical).then_some(DEFAULT_TIMEOUT),
         };
 
-        let body = markup::parse(body);
+        let mut body = markup::parse(body);
+        let mut image = image(app_icon, hints);
+        if image.is_none() {
+            // No image of its own: show the first one from the body that can be loaded,
+            // in place of its alternative text.
+            let from_body = body.images.iter().find_map(|body_image| {
+                resolve(&body_image.source).map(|image| (image, body_image.alt.clone()))
+            });
+            if let Some((found, alt)) = from_body {
+                image = Some(found);
+                body.remove(alt);
+                body.trim();
+            }
+        }
+
         Self {
             id,
             summary: markup::to_plain(summary),
             body: (!body.text.is_empty()).then_some(body.text),
+            styles: body.styles,
             links: body.links,
             actions: buttons,
             default_action,
             kind,
-            image: image(app_icon, hints),
+            image,
             progress: progress.map(|value| value.clamp(0, 100) as u8),
             stack_tag,
             timeout,
@@ -355,6 +372,38 @@ mod tests {
         let n = notify(&[], &hints(vec![("image-data", Value::from(raw))]), -1);
         let expected = Image::Pixels { width: 2, height: 1, bgra: vec![3, 2, 1, 255, 6, 5, 4, 255] };
         assert_eq!(n.image, Some(expected));
+    }
+
+    #[test]
+    fn body_image_is_used_when_the_notification_has_no_other() {
+        let file = std::env::temp_dir().join(format!("shadunst-test-{}.png", std::process::id()));
+        std::fs::write(&file, b"not really a png").unwrap();
+        let body = format!("<img src=\"file://{}\" alt=\"avatar\"/> <b>hello</b>", file.display());
+        let notify = |hints: &HashMap<String, OwnedValue>| {
+            Notification::from_dbus(1, "app", "", "Title", &body, &[], hints, -1)
+        };
+
+        let n = notify(&HashMap::new());
+        assert_eq!(n.image, Some(Image::File(file.clone())));
+        assert_eq!(n.body.as_deref(), Some("hello"));
+        assert_eq!(n.styles.len(), 1);
+        assert_eq!(n.styles[0].range, 0..5);
+
+        // An image sent with the notification wins; the body keeps the alternative text.
+        let raw = (1i32, 1i32, 3i32, false, 8i32, 3i32, vec![1u8, 2, 3]);
+        let n = notify(&hints(vec![("image-data", Value::from(raw))]));
+        assert!(matches!(n.image, Some(Image::Pixels { .. })));
+        assert_eq!(n.body.as_deref(), Some("avatar hello"));
+
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn body_image_that_cannot_be_loaded_shows_its_alternative_text() {
+        let body = "<img src=\"https://x.test/a.png\" alt=\"remote\"/> and <img src=\"/no/such/file.png\" alt=\"missing\"/>";
+        let n = Notification::from_dbus(1, "app", "", "Title", body, &[], &HashMap::new(), -1);
+        assert_eq!(n.image, None);
+        assert_eq!(n.body.as_deref(), Some("remote and missing"));
     }
 
     #[test]
