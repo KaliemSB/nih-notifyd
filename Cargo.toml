@@ -1,0 +1,9 @@
+[package]
+name = "shadunst"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11"] }
+x11rb = "0.13"
