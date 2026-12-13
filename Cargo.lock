@@ -4429,6 +4429,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "raw-window-handle",
  "smallvec",
  "x11rb",
  "zbus 5.19.0",

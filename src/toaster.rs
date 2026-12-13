@@ -8,15 +8,17 @@ use std::time::{Duration, Instant};
 use async_channel::Sender;
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, DispatchPhase, FontStyle, FontWeight,
-    HighlightStyle, Hsla, ImageSource, InteractiveText, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, RenderImage, SharedString, StyledText, TextRun, Transformation,
-    UnderlineStyle, Window, canvas,
-    div, font, hsla, img, percentage, point, prelude::*, px, relative, size, svg,
+    HighlightStyle, Hsla, ImageSource, InteractiveText, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage,
+    SharedString, Size, StyledText, TextRun, Transformation, UnderlineStyle, Window, canvas, div,
+    font, hsla, img, percentage, point, prelude::*, px, relative, size, svg,
 };
 
 use smallvec::{SmallVec, smallvec};
 
+use crate::corner::Corner;
 use crate::dbus::{CloseReason, Event, Request};
+use crate::input_region::InputRegion;
 use crate::markup::{Link, Style, StyleRun};
 use crate::notification::{Image, Kind, Notification};
 use crate::stack::{self, Geo, WIDTH};
@@ -109,26 +111,49 @@ impl ToastSpec {
     }
 }
 
-/// Transparent margin around the stack, giving the drop shadow room to draw.
-pub const MARGIN_X: f32 = 16.;
-pub const MARGIN_TOP: f32 = 8.;
-pub const MARGIN_BOTTOM: f32 = 28.;
+/// Distance from the stack to the two screen edges of its corner, and to the window's
+/// edges on its sides.
+const EDGE_MARGIN: f32 = 16.;
+/// Room past the far end of the stack, where the drop shadow falls.
+const FAR_MARGIN: f32 = 28.;
+/// Tallest a toast gets: a title, a full description and a progress bar.
+const MAX_TOAST_HEIGHT: f32 = 2. * PADDING
+    + LINE_HEIGHT
+    + TEXT_GAP
+    + DESCRIPTION_MAX_LINES as f32 * LINE_HEIGHT
+    + TEXT_GAP
+    + PROGRESS_MARGIN
+    + PROGRESS_HEIGHT;
+/// Tallest the expanded stack gets.
+const MAX_STACK_HEIGHT: f32 =
+    stack::LIMIT as f32 * MAX_TOAST_HEIGHT + (stack::LIMIT - 1) as f32 * stack::GAP;
+const WINDOW_WIDTH: f32 = WIDTH + 2. * EDGE_MARGIN;
+const WINDOW_HEIGHT: f32 = EDGE_MARGIN + MAX_STACK_HEIGHT + FAR_MARGIN;
+
+/// The window is as large as the stack can ever get and sits flush in its screen corner,
+/// so it never has to move or resize. Only the part showing toasts takes pointer input.
+pub fn window_size() -> Size<Pixels> {
+    size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT))
+}
 
 /// How far a toast must be dragged before releasing it dismisses it.
 const SWIPE_THRESHOLD: f32 = 40.;
 /// Pointer travel before a press turns into a swipe and its axis is locked.
 const SWIPE_SLOP: f32 = 4.;
-/// How much a toast follows the pointer in a direction it cannot be dismissed in.
-const SWIPE_RESISTANCE: f32 = 0.15;
 
-/// Directions a toast can be swiped away in: toward the nearest screen edges.
+/// Directions a toast leaves in: toward one of the two screen edges of the stack's corner.
 #[derive(Clone, Copy, PartialEq)]
 enum Exit {
-    Up,
-    Right,
+    /// The top or bottom edge the stack is anchored to.
+    Edge,
+    /// The left or right edge next to the stack.
+    Side,
 }
 
 /// A toast being dragged with the pointer.
+///
+/// Offsets are relative to the corner, like the stack's layout: positive `dx` is toward
+/// the side edge and negative `dy` toward the anchored edge, whichever corner that is.
 struct Swipe {
     id: u32,
     start: Point<Pixels>,
@@ -142,9 +167,9 @@ impl Swipe {
     /// The direction this swipe dismisses in, once dragged far enough.
     fn exit(&self) -> Option<Exit> {
         if self.dx >= SWIPE_THRESHOLD {
-            Some(Exit::Right)
+            Some(Exit::Side)
         } else if self.dy <= -SWIPE_THRESHOLD {
-            Some(Exit::Up)
+            Some(Exit::Edge)
         } else {
             None
         }
@@ -206,13 +231,20 @@ pub struct Toaster {
     swipe: Option<Swipe>,
     /// Toast whose description has a link under the pointer.
     hovered_link: Option<u32>,
-    window_height: f32,
+    corner: Corner,
+    /// Set up on the first frame, once the window exists.
+    input_region: Option<InputRegion>,
     /// Closures and invoked actions, reported back to the notification's sender.
     events: Sender<Event>,
 }
 
 impl Toaster {
-    pub fn new(theme: Theme, font_family: SharedString, events: Sender<Event>) -> Self {
+    pub fn new(
+        theme: Theme,
+        font_family: SharedString,
+        corner: Corner,
+        events: Sender<Event>,
+    ) -> Self {
         Self {
             toasts: Vec::new(),
             expanded: false,
@@ -220,7 +252,8 @@ impl Toaster {
             font_family,
             swipe: None,
             hovered_link: None,
-            window_height: 1.,
+            corner,
+            input_region: None,
             events,
         }
     }
@@ -229,7 +262,7 @@ impl Toaster {
         match request {
             Request::Notify(notification) => self.add(notification, window, cx),
             Request::Close(id) => {
-                self.dismiss(id, Exit::Up, (0., 0.), CloseReason::Closed, cx);
+                self.dismiss(id, Exit::Edge, (0., 0.), CloseReason::Closed, cx);
             }
         }
     }
@@ -327,8 +360,8 @@ impl Toaster {
         let current = toast.current(now);
         let from = Geo { x: current.x + offset.0, y: current.y + offset.1, ..current };
         let to = match exit {
-            Exit::Up => Geo { y: from.y - from.h * 0.5, ..from },
-            Exit::Right => Geo { x: from.x + from.w * 0.5, ..from },
+            Exit::Edge => Geo { y: from.y - from.h * 0.5, ..from },
+            Exit::Side => Geo { x: from.x + from.w * 0.5, ..from },
         };
         toast.closing = true;
         toast.deadline = None;
@@ -348,18 +381,21 @@ impl Toaster {
     }
 
     fn move_swipe(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let corner = self.corner;
         let Some(swipe) = &mut self.swipe else {
             return;
         };
-        let dx = f32::from(position.x - swipe.start.x);
-        let dy = f32::from(position.y - swipe.start.y);
+        // Pointer travel, turned to be relative to the corner.
+        let dx = f32::from(position.x - swipe.start.x) * if corner.is_left() { -1. } else { 1. };
+        let dy = f32::from(position.y - swipe.start.y) * if corner.is_bottom() { -1. } else { 1. };
         if swipe.horizontal.is_none() && dx.abs().max(dy.abs()) > SWIPE_SLOP {
             swipe.horizontal = Some(dx.abs() > dy.abs());
         }
-        // Follow the pointer toward an edge the toast can leave by; resist the other way.
+        // A toast only follows the pointer toward the edges it can leave by. Moving it the
+        // other way would slide it under the far side of the window, cutting it off.
         (swipe.dx, swipe.dy) = match swipe.horizontal {
-            Some(true) => (if dx > 0. { dx } else { dx * SWIPE_RESISTANCE }, 0.),
-            Some(false) => (0., if dy < 0. { dy } else { dy * SWIPE_RESISTANCE }),
+            Some(true) => (dx.max(0.), 0.),
+            Some(false) => (0., dy.min(0.)),
             None => (0., 0.),
         };
         cx.notify();
@@ -389,10 +425,10 @@ impl Toaster {
 
         // Collapsing was held off during the swipe; catch up if the pointer ended elsewhere.
         let pointer = window.mouse_position();
-        let (x, y) = (f32::from(pointer.x) - MARGIN_X, f32::from(pointer.y) - MARGIN_TOP);
+        let (left, top, width, height) = self.stack_rect();
         let over_stack = window.is_window_hovered()
-            && (0. ..WIDTH).contains(&x)
-            && (0. ..self.stack_bottom()).contains(&y);
+            && (left..left + width).contains(&f32::from(pointer.x))
+            && (top..top + height).contains(&f32::from(pointer.y));
         if !over_stack {
             self.set_expanded(false, cx);
         }
@@ -401,7 +437,7 @@ impl Toaster {
 
     fn invoke(&mut self, id: u32, key: &str, cx: &mut Context<Self>) {
         self.events.try_send(Event::ActionInvoked { id, key: key.to_string() }).ok();
-        self.dismiss(id, Exit::Up, (0., 0.), CloseReason::Dismissed, cx);
+        self.dismiss(id, Exit::Edge, (0., 0.), CloseReason::Dismissed, cx);
     }
 
     fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
@@ -444,7 +480,7 @@ impl Toaster {
                 let still_due =
                     this.toasts.iter().any(|t| t.id == id && t.timer_generation == generation);
                 if still_due {
-                    this.dismiss(id, Exit::Up, (0., 0.), CloseReason::Expired, cx);
+                    this.dismiss(id, Exit::Edge, (0., 0.), CloseReason::Expired, cx);
                 }
             })
             .ok();
@@ -463,8 +499,8 @@ impl Toaster {
         }
     }
 
-    /// Bottom edge of the resting stack: the area that counts as hovering it.
-    fn stack_bottom(&self) -> f32 {
+    /// Extent of the resting stack, measured from the edge it is anchored to.
+    fn stack_extent(&self) -> f32 {
         self.toasts
             .iter()
             .filter(|t| !t.closing && t.to.opacity > 0.)
@@ -472,17 +508,13 @@ impl Toaster {
             .fold(0., f32::max)
     }
 
-    /// Height the window needs so no toast is clipped, now or later in its animation.
-    fn needed_height(&self, now: Instant) -> f32 {
-        let bottom = self
-            .toasts
-            .iter()
-            .map(|t| {
-                let resting = if t.to.opacity > 0. { t.to.bottom() } else { 0. };
-                if t.animating(now) { resting.max(t.from.bottom()) } else { resting }
-            })
-            .fold(0., f32::max);
-        (MARGIN_TOP + bottom + MARGIN_BOTTOM).ceil().max(1.)
+    /// Where the resting stack is in the window: left, top, width, height. This is the area
+    /// that counts as hovering the stack, and the only part of the window taking input.
+    fn stack_rect(&self) -> (f32, f32, f32, f32) {
+        let height = self.stack_extent();
+        let top =
+            if self.corner.is_bottom() { WINDOW_HEIGHT - EDGE_MARGIN - height } else { EDGE_MARGIN };
+        (EDGE_MARGIN, top, WIDTH, height)
     }
 
     fn render_toast(&self, toast: &Toast, now: Instant, cx: &mut Context<Self>) -> AnyElement {
@@ -619,14 +651,15 @@ impl Toaster {
                     .hover(|style| style.bg(ghost_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dismiss(id, Exit::Up, (0., 0.), CloseReason::Dismissed, cx);
+                        this.dismiss(id, Exit::Edge, (0., 0.), CloseReason::Dismissed, cx);
                     }))
             });
 
         div()
             .absolute()
-            .left(px(geo.x))
-            .top(px(geo.y))
+            // The layout is relative to the stack's corner: mirror it for the other corners.
+            .map(|toast| if self.corner.is_left() { toast.right(px(geo.x)) } else { toast.left(px(geo.x)) })
+            .map(|toast| if self.corner.is_bottom() { toast.bottom(px(geo.y)) } else { toast.top(px(geo.y)) })
             .w(px(geo.w))
             .h(px(geo.h))
             .rounded(px(RADIUS * scale))
@@ -678,10 +711,13 @@ impl Render for Toaster {
             window.remove_window();
         }
 
-        let height = self.needed_height(now);
-        if height != self.window_height {
-            self.window_height = height;
-            window.resize(size(px(WIDTH + 2. * MARGIN_X), px(height)));
+        let (left, top, width, height) = self.stack_rect();
+        if self.input_region.is_none() {
+            self.input_region = InputRegion::for_window(window);
+        }
+        if let Some(input_region) = &mut self.input_region {
+            let scale = window.scale_factor();
+            input_region.set(left * scale, top * scale, width * scale, height * scale);
         }
         if self.toasts.iter().any(|t| t.animating(now)) {
             window.request_animation_frame();
@@ -733,10 +769,10 @@ impl Render for Toaster {
             div()
                 .id("stack")
                 .absolute()
-                .left(px(MARGIN_X))
-                .top(px(MARGIN_TOP))
-                .w(px(WIDTH))
-                .h(px(self.stack_bottom()))
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .h(px(height))
                 // Expand on pointer movement rather than on the hover listener: right after
                 // the pointer leaves the window, GPUI still hit-tests against its last
                 // position inside it and reports the stack as hovered again.

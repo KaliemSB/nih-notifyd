@@ -6,7 +6,8 @@ edition = "2024"
 [dependencies]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11"] }
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["shape"] }
+raw-window-handle = "0.6"
 zbus = "5"
 async-channel = "2"
 freedesktop-icons = "0.4"

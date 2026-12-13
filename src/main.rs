@@ -1,6 +1,8 @@
 //! shadcn-styled desktop notifications for X11, rendered with GPUI.
 
+mod corner;
 mod dbus;
+mod input_region;
 mod markup;
 mod notification;
 mod stack;
@@ -14,18 +16,24 @@ use async_channel::Sender;
 use gpui::{
     App, AssetSource, AsyncApp, Bounds, Font, FontStyle, FontWeight, QuitMode, SharedString,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, font, point,
-    prelude::*, px, size,
+    prelude::*,
 };
 use gpui_platform::application;
 use x11rb::protocol::xproto::ConnectionExt;
 
+use corner::Corner;
 use dbus::{Event, Request};
 use notification::{Action, Kind, Notification};
 use theme::Theme;
 use toaster::Toaster;
 
-/// Distance between the stack and the screen edges.
-const SCREEN_MARGIN: f32 = 16.;
+/// How toasts look and where they go; the same for every window opened.
+#[derive(Clone)]
+struct Settings {
+    theme: Theme,
+    font_family: SharedString,
+    corner: Corner,
+}
 
 struct Assets;
 
@@ -64,16 +72,15 @@ fn compositor_running() -> bool {
     check().unwrap_or(false)
 }
 
-/// Place the toast window in the top-right corner of the primary display.
-fn window_options(cx: &App) -> Option<WindowOptions> {
+/// Place the toast window flush in a corner of the primary display.
+fn window_options(cx: &App, corner: Corner) -> Option<WindowOptions> {
     let display = cx.primary_display()?;
-    // The window is resized to fit the stack on its first frame.
-    let window_size = size(px(stack::WIDTH + 2. * toaster::MARGIN_X), px(1.));
-    let origin = display.bounds().top_right()
-        + point(
-            -(window_size.width + px(SCREEN_MARGIN - toaster::MARGIN_X)),
-            px(SCREEN_MARGIN - toaster::MARGIN_TOP),
-        );
+    let screen = display.bounds();
+    let window_size = toaster::window_size();
+    let origin = point(
+        if corner.is_left() { screen.left() } else { screen.right() - window_size.width },
+        if corner.is_bottom() { screen.bottom() - window_size.height } else { screen.top() },
+    );
     Some(WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: window_size })),
         display_id: Some(display.id()),
@@ -128,18 +135,18 @@ fn choose_font(cx: &App) -> SharedString {
 async fn open_window(
     cx: &mut AsyncApp,
     notification: Notification,
-    theme: Theme,
-    font_family: SharedString,
+    settings: Settings,
     events: Sender<Event>,
 ) -> Option<WindowHandle<Toaster>> {
-    let Some(options) = cx.update(|cx| window_options(cx)) else {
+    let Settings { theme, font_family, corner } = settings;
+    let Some(options) = cx.update(|cx| window_options(cx, corner)) else {
         eprintln!("shadunst: no display to show notifications on");
         return None;
     };
     let opened = cx
         .open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut toaster = Toaster::new(theme, font_family, events);
+                let mut toaster = Toaster::new(theme, font_family, corner, events);
                 toaster.add(notification, window, cx);
                 toaster
             })
@@ -196,6 +203,14 @@ fn main() {
         Ok("light") => Theme::light(),
         _ => Theme::dark(),
     };
+    let corner = match std::env::var("SHADUNST_CORNER") {
+        Ok(name) => Corner::parse(&name).unwrap_or_else(|| {
+            let names = Corner::NAMES.join(", ");
+            eprintln!("shadunst: unknown corner {name:?}, using the default. Corners: {names}");
+            Corner::default()
+        }),
+        Err(_) => Corner::default(),
+    };
     if !compositor_running() {
         eprintln!(
             "shadunst: no compositor found. Start one (for example picom); \
@@ -234,7 +249,7 @@ fn main() {
                 .detach();
         }
 
-        let font_family = choose_font(cx);
+        let settings = Settings { theme, font_family: choose_font(cx), corner };
 
         // The window only exists while there are toasts; it closes itself when the last one goes.
         cx.spawn(async move |cx| {
@@ -253,8 +268,7 @@ fn main() {
                 }
                 // Closing a notification that is no longer shown needs no window.
                 if let Some(Request::Notify(notification)) = request {
-                    window =
-                        open_window(cx, notification, theme, font_family.clone(), events.clone()).await;
+                    window = open_window(cx, notification, settings.clone(), events.clone()).await;
                 }
             }
         })
