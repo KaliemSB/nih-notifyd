@@ -1,6 +1,6 @@
 [package]
 name = "nih-notifyd"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A notification daemon for X11 that looks like a shadcn/ui toast"
 license = "MIT"
