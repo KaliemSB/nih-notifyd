@@ -89,6 +89,9 @@ fn options(cx: &App, corner: Corner, margin: Insets) -> Option<WindowOptions> {
         is_movable: false,
         // WM_CLASS, so compositor rules can match `class_g = 'nih-notifyd'`.
         app_id: Some("nih-notifyd".into()),
+        // The window never takes focus, so GPUI counts it as inactive and would cap
+        // animations that no input drives (stack expand, enter, exit) at about 30 fps.
+        inactive_frame_interval: None,
         ..Default::default()
     })
 }
