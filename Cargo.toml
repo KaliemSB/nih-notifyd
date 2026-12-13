@@ -2,6 +2,9 @@
 name = "nih-notifyd"
 version = "0.1.0"
 edition = "2024"
+description = "A notification daemon for X11 that looks like a shadcn/ui toast"
+license = "MIT"
+repository = "https://github.com/KaliemSB/nih-notifyd"
 
 [dependencies]
 gpui = "=0.3.0"
