@@ -79,7 +79,8 @@ case ":$PATH:" in
 esac
 
 # Runtime requirements the binary cannot check before it starts.
-if ! ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1'; then
+# Not `grep -q`: it stops reading early, ldconfig dies of SIGPIPE, and pipefail fails the test.
+if ! ldconfig -p 2>/dev/null | grep 'libvulkan\.so\.1' >/dev/null; then
     warn "No Vulkan loader found (libvulkan.so.1). nih-notifyd renders with Vulkan: install vulkan-icd-loader and your GPU's Vulkan driver."
 fi
 if ! pgrep -x picom >/dev/null && ! pgrep -x compton >/dev/null && ! pgrep -x xcompmgr >/dev/null; then
