@@ -1,0 +1,300 @@
+//! A desktop notification as received over D-Bus, reduced to what a toast shows.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use zbus::zvariant::OwnedValue;
+
+use crate::markup;
+
+/// Auto-dismiss delay when the sender leaves it up to the server.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hint selecting a status icon: `success`, `info`, `warning`, `error` or `loading`.
+const KIND_HINT: &str = "x-shadunst-type";
+/// Largest accepted side of an `image-data` image, in pixels.
+const MAX_IMAGE_SIDE: i32 = 4096;
+/// Pixel size asked of the icon theme; toasts show images at 40px, doubled for HiDPI.
+const ICON_SIZE: u16 = 96;
+
+/// Status icon shown next to the text, as in the shadcn toast `type` option.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Success,
+    Info,
+    Warning,
+    Error,
+    Loading,
+}
+
+impl Kind {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "success" => Self::Success,
+            "info" => Self::Info,
+            "warning" => Self::Warning,
+            "error" => Self::Error,
+            "loading" => Self::Loading,
+            _ => return None,
+        })
+    }
+}
+
+/// Picture attached to a notification: a contact's avatar, album art, an app icon.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Image {
+    /// Raw pixels sent inline, converted to tightly packed BGRA.
+    Pixels { width: u32, height: u32, bgra: Vec<u8> },
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Action {
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Notification {
+    pub id: u32,
+    pub summary: String,
+    pub body: Option<String>,
+    /// Actions shown as buttons.
+    pub actions: Vec<Action>,
+    /// Whether clicking the toast itself invokes the `default` action.
+    pub default_action: bool,
+    pub kind: Option<Kind>,
+    pub image: Option<Image>,
+    /// `None` keeps the notification until it is closed.
+    pub timeout: Option<Duration>,
+}
+
+impl Notification {
+    /// Build from the arguments of `org.freedesktop.Notifications.Notify`.
+    pub fn from_dbus(
+        id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: &[String],
+        hints: &HashMap<String, OwnedValue>,
+        expire_timeout: i32,
+    ) -> Self {
+        let critical = hints.get("urgency").and_then(|v| u8::try_from(v).ok()) == Some(2);
+
+        // Actions arrive as a flat list of alternating keys and labels.
+        let mut default_action = false;
+        let mut buttons = Vec::new();
+        for pair in actions.chunks_exact(2) {
+            if pair[0] == "default" {
+                default_action = true;
+            } else {
+                buttons.push(Action { key: pair[0].clone(), label: pair[1].clone() });
+            }
+        }
+
+        let kind = hints
+            .get(KIND_HINT)
+            .and_then(|v| <&str>::try_from(v).ok())
+            .and_then(Kind::parse)
+            .or(critical.then_some(Kind::Error));
+
+        let timeout = match expire_timeout {
+            0 => None,
+            millis if millis > 0 => Some(Duration::from_millis(millis as u64)),
+            // Critical notifications stay until dealt with.
+            _ => (!critical).then_some(DEFAULT_TIMEOUT),
+        };
+
+        let body = markup::to_plain(body);
+        Self {
+            id,
+            summary: markup::to_plain(summary),
+            body: (!body.is_empty()).then_some(body),
+            actions: buttons,
+            default_action,
+            kind,
+            image: image(app_icon, hints),
+            timeout,
+        }
+    }
+}
+
+/// Pick the notification's image, in the order the specification gives.
+fn image(app_icon: &str, hints: &HashMap<String, OwnedValue>) -> Option<Image> {
+    let pixels = |key: &str| hints.get(key).and_then(image_data);
+    let named = |key: &str| hints.get(key).and_then(|v| <&str>::try_from(v).ok()).and_then(resolve);
+    pixels("image-data")
+        .or_else(|| pixels("image_data"))
+        .or_else(|| named("image-path"))
+        .or_else(|| named("image_path"))
+        .or_else(|| resolve(app_icon))
+        .or_else(|| pixels("icon_data"))
+}
+
+/// Decode an `image-data` hint: `(width, height, rowstride, has_alpha, bits_per_sample, channels, data)`.
+fn image_data(value: &OwnedValue) -> Option<Image> {
+    type Raw = (i32, i32, i32, bool, i32, i32, Vec<u8>);
+    let (width, height, rowstride, _, bits_per_sample, channels, data) =
+        Raw::try_from(value.try_clone().ok()?).ok()?;
+    let bgra = packed_bgra(width, height, rowstride, bits_per_sample, channels, &data)?;
+    Some(Image::Pixels { width: width as u32, height: height as u32, bgra })
+}
+
+/// Convert RGB or RGBA rows, possibly padded to `rowstride`, into tightly packed BGRA.
+fn packed_bgra(
+    width: i32,
+    height: i32,
+    rowstride: i32,
+    bits_per_sample: i32,
+    channels: i32,
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    let sides = 1..=MAX_IMAGE_SIDE;
+    if !sides.contains(&width) || !sides.contains(&height) || bits_per_sample != 8 {
+        return None;
+    }
+    if !(3..=4).contains(&channels) || rowstride < width * channels {
+        return None;
+    }
+    let (width, height) = (width as usize, height as usize);
+    let (rowstride, channels) = (rowstride as usize, channels as usize);
+    // The last row need not be padded out to the full rowstride.
+    if data.len() < (height - 1) * rowstride + width * channels {
+        return None;
+    }
+
+    let mut bgra = Vec::with_capacity(width * height * 4);
+    for row in data.chunks(rowstride).take(height) {
+        for pixel in row[..width * channels].chunks_exact(channels) {
+            let alpha = if channels == 4 { pixel[3] } else { u8::MAX };
+            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
+        }
+    }
+    Some(bgra)
+}
+
+/// Turn a file path, a `file://` URI or an icon theme name into an image file.
+fn resolve(icon: &str) -> Option<Image> {
+    if icon.is_empty() {
+        return None;
+    }
+    let path = if let Some(uri_path) = icon.strip_prefix("file://") {
+        PathBuf::from(percent_decode(uri_path))
+    } else if icon.starts_with('/') {
+        PathBuf::from(icon)
+    } else {
+        themed_icon(icon)?
+    };
+    path.is_file().then_some(Image::File(path))
+}
+
+/// Look an icon name up in the user's GTK icon theme, then in common fallbacks.
+fn themed_icon(name: &str) -> Option<PathBuf> {
+    static GTK_THEME: OnceLock<Option<String>> = OnceLock::new();
+    let gtk_theme = GTK_THEME.get_or_init(freedesktop_icons::default_theme_gtk);
+    gtk_theme
+        .iter()
+        .map(String::as_str)
+        .chain(["hicolor", "Adwaita", "AdwaitaLegacy"])
+        .find_map(|theme| {
+            freedesktop_icons::lookup(name).with_size(ICON_SIZE).with_theme(theme).with_cache().find()
+        })
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| text.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::zvariant::Value;
+
+    fn hints(entries: Vec<(&str, Value<'static>)>) -> HashMap<String, OwnedValue> {
+        entries.into_iter().map(|(key, value)| (key.to_string(), value.try_into().unwrap())).collect()
+    }
+
+    fn notify(actions: &[&str], hints: &HashMap<String, OwnedValue>, expire: i32) -> Notification {
+        let actions: Vec<String> = actions.iter().map(|s| s.to_string()).collect();
+        Notification::from_dbus(7, "", "Title", "<b>Body</b>", &actions, hints, expire)
+    }
+
+    #[test]
+    fn default_action_is_not_a_button() {
+        let n = notify(&["default", "Open", "reply", "Reply"], &HashMap::new(), -1);
+        assert!(n.default_action);
+        assert_eq!(n.actions, [Action { key: "reply".into(), label: "Reply".into() }]);
+        assert_eq!(n.body.as_deref(), Some("Body"));
+    }
+
+    #[test]
+    fn timeout_follows_the_request_then_urgency() {
+        let critical = hints(vec![("urgency", Value::U8(2))]);
+        assert_eq!(notify(&[], &HashMap::new(), -1).timeout, Some(DEFAULT_TIMEOUT));
+        assert_eq!(notify(&[], &HashMap::new(), 0).timeout, None);
+        assert_eq!(notify(&[], &HashMap::new(), 1500).timeout, Some(Duration::from_millis(1500)));
+        assert_eq!(notify(&[], &critical, -1).timeout, None);
+        assert_eq!(notify(&[], &critical, 1500).timeout, Some(Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn kind_comes_from_the_hint_or_critical_urgency() {
+        let critical = hints(vec![("urgency", Value::U8(2))]);
+        let success = hints(vec![("urgency", Value::U8(2)), (KIND_HINT, Value::from("success"))]);
+        assert_eq!(notify(&[], &HashMap::new(), -1).kind, None);
+        assert_eq!(notify(&[], &critical, -1).kind, Some(Kind::Error));
+        assert_eq!(notify(&[], &success, -1).kind, Some(Kind::Success));
+    }
+
+    #[test]
+    fn image_data_hint_is_decoded() {
+        // 2x1 RGB with one byte of row padding.
+        let raw = (2i32, 1i32, 7i32, false, 8i32, 3i32, vec![1u8, 2, 3, 4, 5, 6, 0]);
+        let n = notify(&[], &hints(vec![("image-data", Value::from(raw))]), -1);
+        let expected = Image::Pixels { width: 2, height: 1, bgra: vec![3, 2, 1, 255, 6, 5, 4, 255] };
+        assert_eq!(n.image, Some(expected));
+    }
+
+    #[test]
+    fn padded_rows_are_packed_and_channels_swapped() {
+        // 1x2 RGBA, rowstride 6, last row unpadded.
+        let data = [10, 20, 30, 40, 0, 0, 50, 60, 70, 80];
+        assert_eq!(packed_bgra(1, 2, 6, 8, 4, &data), Some(vec![30, 20, 10, 40, 70, 60, 50, 80]));
+    }
+
+    #[test]
+    fn malformed_image_data_is_rejected() {
+        assert_eq!(packed_bgra(2, 2, 6, 8, 3, &[0; 5]), None); // too short
+        assert_eq!(packed_bgra(2, 1, 4, 8, 3, &[0; 6]), None); // rowstride below width
+        assert_eq!(packed_bgra(0, 1, 0, 8, 3, &[]), None);
+        assert_eq!(packed_bgra(1, 1, 3, 16, 3, &[0; 6]), None);
+        assert_eq!(packed_bgra(MAX_IMAGE_SIDE + 1, 1, i32::MAX, 8, 4, &[]), None);
+    }
+
+    #[test]
+    fn file_uris_are_decoded() {
+        assert_eq!(percent_decode("/tmp/a%20b%C3%A9.png"), "/tmp/a bé.png");
+        assert_eq!(percent_decode("/tmp/100%.png"), "/tmp/100%.png");
+    }
+}

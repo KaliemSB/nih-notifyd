@@ -7,3 +7,8 @@ edition = "2024"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11"] }
 x11rb = "0.13"
+zbus = "5"
+async-channel = "2"
+freedesktop-icons = "0.4"
+image = { version = "0.25", default-features = false }
+smallvec = "1"

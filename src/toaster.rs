@@ -1,14 +1,21 @@
 //! The toast window: a stack of shadcn-styled toasts with hover-to-expand,
 //! auto-dismiss, a close button and action buttons.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_channel::Sender;
 use gpui::{
-    AnyElement, BoxShadow, Context, DispatchPhase, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, TextRun, Window, canvas,
-    div, hsla, point, prelude::*, px, size, svg,
+    Animation, AnimationExt, AnyElement, BoxShadow, Context, DispatchPhase, FontWeight, Hsla,
+    ImageSource, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Pixels, Point, RenderImage, SharedString, TextRun, Transformation, Window, canvas,
+    div, hsla, img, percentage, point, prelude::*, px, size, svg,
 };
 
+use smallvec::{SmallVec, smallvec};
+
+use crate::dbus::{CloseReason, Event, Request};
+use crate::notification::{Image, Kind, Notification};
 use crate::stack::{self, Geo, WIDTH};
 use crate::theme::Theme;
 
@@ -22,21 +29,65 @@ const BUTTON_TEXT_SIZE: f32 = 13.;
 const BUTTON_HEIGHT: f32 = 28.;
 const BUTTON_PADDING_X: f32 = 10.;
 const DESCRIPTION_MAX_LINES: usize = 4;
+const ICON_SIZE: f32 = 16.;
+const IMAGE_SIZE: f32 = 40.;
 
-#[derive(Clone)]
-pub struct ToastAction {
+struct ToastAction {
     /// Identifier reported back when the action is invoked.
-    pub key: SharedString,
-    pub label: SharedString,
+    key: SharedString,
+    label: SharedString,
 }
 
-#[derive(Clone)]
-pub struct ToastSpec {
-    pub title: SharedString,
-    pub description: Option<SharedString>,
-    pub actions: Vec<ToastAction>,
+/// What a toast shows, prepared for rendering.
+struct ToastSpec {
+    title: SharedString,
+    description: Option<SharedString>,
+    actions: Vec<ToastAction>,
+    /// Whether clicking the toast invokes the notification's `default` action.
+    default_action: bool,
+    kind: Option<Kind>,
+    image: Option<ImageSource>,
     /// `None` keeps the toast until it is closed.
-    pub timeout: Option<Duration>,
+    timeout: Option<Duration>,
+}
+
+impl From<Notification> for ToastSpec {
+    fn from(notification: Notification) -> Self {
+        let image = notification.image.and_then(|image| match image {
+            Image::File(path) => Some(ImageSource::from(path)),
+            Image::Pixels { width, height, bgra } => {
+                let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
+                let frames: SmallVec<[image::Frame; 1]> = smallvec![image::Frame::new(buffer)];
+                Some(ImageSource::Render(Arc::new(RenderImage::new(frames))))
+            }
+        });
+        Self {
+            title: notification.summary.into(),
+            description: notification.body.map(Into::into),
+            actions: notification
+                .actions
+                .into_iter()
+                .map(|action| ToastAction { key: action.key.into(), label: action.label.into() })
+                .collect(),
+            default_action: notification.default_action,
+            kind: notification.kind,
+            image,
+            timeout: notification.timeout,
+        }
+    }
+}
+
+impl ToastSpec {
+    /// Width taken by the image or status icon before the text, including the gap after it.
+    fn leading_width(&self) -> f32 {
+        if self.image.is_some() {
+            IMAGE_SIZE + CONTENT_GAP
+        } else if self.kind.is_some() {
+            ICON_SIZE + CONTENT_GAP
+        } else {
+            0.
+        }
+    }
 }
 
 /// Transparent margin around the stack, giving the drop shadow room to draw.
@@ -60,7 +111,7 @@ enum Exit {
 
 /// A toast being dragged with the pointer.
 struct Swipe {
-    id: u64,
+    id: u32,
     start: Point<Pixels>,
     /// Locked once the pointer has moved past `SWIPE_SLOP`.
     horizontal: Option<bool>,
@@ -82,7 +133,7 @@ impl Swipe {
 }
 
 struct Toast {
-    id: u64,
+    id: u32,
     spec: ToastSpec,
     /// Natural height, with all content visible.
     height: f32,
@@ -130,31 +181,31 @@ pub struct Toaster {
     /// Newest first.
     toasts: Vec<Toast>,
     expanded: bool,
-    next_id: u64,
     theme: Theme,
     swipe: Option<Swipe>,
     window_height: f32,
-    /// Quit the app once the last toast is gone. Only for the demo.
-    pub quit_when_empty: bool,
+    /// Closures and invoked actions, reported back to the notification's sender.
+    events: Sender<Event>,
 }
 
 impl Toaster {
-    pub fn new(theme: Theme, window_height: f32) -> Self {
-        Self {
-            toasts: Vec::new(),
-            expanded: false,
-            next_id: 1,
-            theme,
-            swipe: None,
-            window_height,
-            quit_when_empty: false,
+    pub fn new(theme: Theme, events: Sender<Event>) -> Self {
+        Self { toasts: Vec::new(), expanded: false, theme, swipe: None, window_height: 1., events }
+    }
+
+    pub fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        match request {
+            Request::Notify(notification) => self.add(notification, window, cx),
+            Request::Close(id) => {
+                self.dismiss(id, Exit::Up, (0., 0.), CloseReason::Closed, cx);
+            }
         }
     }
 
-    pub fn add(&mut self, spec: ToastSpec, window: &mut Window, cx: &mut Context<Self>) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-
+    /// Show a notification, or update the toast already showing one with the same id.
+    pub fn add(&mut self, notification: Notification, window: &mut Window, cx: &mut Context<Self>) {
+        let id = notification.id;
+        let spec = ToastSpec::from(notification);
         let action_widths: Vec<f32> = spec
             .actions
             .iter()
@@ -166,39 +217,51 @@ impl Toaster {
             .collect();
         let height = natural_height(&spec, &action_widths, window);
 
-        // Slide in from above the stack.
-        let entering =
-            Geo { x: 0., y: -height, w: WIDTH, h: height, opacity: 0., content_opacity: 1. };
-        self.toasts.insert(
-            0,
-            Toast {
-                id,
-                remaining: spec.timeout,
-                spec,
-                height,
-                action_widths,
-                from: entering,
-                to: entering,
-                started: Instant::now(),
-                closing: false,
-                deadline: None,
-                timer_generation: 0,
-            },
-        );
+        if let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id && !t.closing) {
+            // Replacing keeps the toast's place in the stack and restarts its countdown.
+            toast.remaining = spec.timeout;
+            toast.deadline = None;
+            toast.timer_generation += 1;
+            toast.spec = spec;
+            toast.height = height;
+            toast.action_widths = action_widths;
+        } else {
+            // Slide in from above the stack.
+            let entering =
+                Geo { x: 0., y: -height, w: WIDTH, h: height, opacity: 0., content_opacity: 1. };
+            self.toasts.insert(
+                0,
+                Toast {
+                    id,
+                    remaining: spec.timeout,
+                    spec,
+                    height,
+                    action_widths,
+                    from: entering,
+                    to: entering,
+                    started: Instant::now(),
+                    closing: false,
+                    deadline: None,
+                    timer_generation: 0,
+                },
+            );
+        }
         self.relayout();
         if !self.expanded {
             self.start_countdown(id, cx);
         }
         cx.notify();
-        id
-    }
-
-    pub fn close(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.dismiss(id, Exit::Up, (0., 0.), cx);
     }
 
     /// Animate a toast out toward `exit`, starting `offset` away from where it rests.
-    fn dismiss(&mut self, id: u64, exit: Exit, offset: (f32, f32), cx: &mut Context<Self>) {
+    fn dismiss(
+        &mut self,
+        id: u32,
+        exit: Exit,
+        offset: (f32, f32),
+        reason: CloseReason,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
         let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id && !t.closing) else {
             return;
@@ -214,11 +277,12 @@ impl Toaster {
         toast.remaining = None;
         toast.timer_generation += 1;
         toast.animate(from, Geo { opacity: 0., content_opacity: 0., ..to }, now);
+        self.events.try_send(Event::Closed { id, reason }).ok();
         self.relayout();
         cx.notify();
     }
 
-    fn start_swipe(&mut self, id: u64, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn start_swipe(&mut self, id: u32, position: Point<Pixels>, cx: &mut Context<Self>) {
         if self.toasts.iter().any(|t| t.id == id && !t.closing) {
             self.swipe = Some(Swipe { id, start: position, horizontal: None, dx: 0., dy: 0. });
             cx.notify();
@@ -248,8 +312,14 @@ impl Toaster {
             return;
         };
         let offset = (swipe.dx, swipe.dy);
+        let clicked = swipe.horizontal.is_none();
+        let has_default_action =
+            self.toasts.iter().any(|t| t.id == swipe.id && !t.closing && t.spec.default_action);
         if let Some(exit) = swipe.exit() {
-            self.dismiss(swipe.id, exit, offset, cx);
+            self.dismiss(swipe.id, exit, offset, CloseReason::Dismissed, cx);
+        } else if clicked && has_default_action {
+            // A press released without moving is a click on the toast itself.
+            self.invoke(swipe.id, "default", cx);
         } else if let Some(toast) = self.toasts.iter_mut().find(|t| t.id == swipe.id) {
             // Not far enough: settle back into place.
             let now = Instant::now();
@@ -270,10 +340,9 @@ impl Toaster {
         cx.notify();
     }
 
-    fn invoke(&mut self, id: u64, key: &str, cx: &mut Context<Self>) {
-        // Becomes the D-Bus `ActionInvoked` signal once the notification server exists.
-        println!("action invoked: toast={id} key={key}");
-        self.close(id, cx);
+    fn invoke(&mut self, id: u32, key: &str, cx: &mut Context<Self>) {
+        self.events.try_send(Event::ActionInvoked { id, key: key.to_string() }).ok();
+        self.dismiss(id, Exit::Up, (0., 0.), CloseReason::Dismissed, cx);
     }
 
     fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
@@ -286,7 +355,7 @@ impl Toaster {
 
         // Hovering the stack pauses every countdown; leaving resumes them.
         let now = Instant::now();
-        let ids: Vec<u64> = self.toasts.iter().map(|t| t.id).collect();
+        let ids: Vec<u32> = self.toasts.iter().map(|t| t.id).collect();
         for id in ids {
             if expanded {
                 let toast = self.toasts.iter_mut().find(|t| t.id == id).unwrap();
@@ -300,7 +369,7 @@ impl Toaster {
         }
     }
 
-    fn start_countdown(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn start_countdown(&mut self, id: u32, cx: &mut Context<Self>) {
         let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id && !t.closing) else {
             return;
         };
@@ -316,7 +385,7 @@ impl Toaster {
                 let still_due =
                     this.toasts.iter().any(|t| t.id == id && t.timer_generation == generation);
                 if still_due {
-                    this.close(id, cx);
+                    this.dismiss(id, Exit::Up, (0., 0.), CloseReason::Expired, cx);
                 }
             })
             .ok();
@@ -370,6 +439,19 @@ impl Toaster {
         let interactive = !toast.closing && geo.content_opacity > 0.5;
         let (button_hover, ghost_hover) = (theme.button_hover, theme.ghost_hover);
 
+        let leading = match (&toast.spec.image, toast.spec.kind) {
+            (Some(image), _) => Some(
+                img(image.clone())
+                    .flex_none()
+                    .size(px(IMAGE_SIZE))
+                    .rounded(px(8.))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+            ),
+            (None, Some(kind)) => Some(kind_icon(kind, id, theme)),
+            (None, None) => None,
+        };
+
         let text = div()
             .flex_1()
             .min_w_0()
@@ -416,7 +498,7 @@ impl Toaster {
         });
 
         let close = div()
-            .id(("close", id))
+            .id(("close", id as u64))
             .flex_none()
             .size(px(BUTTON_HEIGHT))
             .flex()
@@ -429,7 +511,9 @@ impl Toaster {
                     .cursor_pointer()
                     .hover(|style| style.bg(ghost_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| this.close(id, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dismiss(id, Exit::Up, (0., 0.), CloseReason::Dismissed, cx);
+                    }))
             });
 
         div()
@@ -469,6 +553,7 @@ impl Toaster {
                     .text_size(px(TEXT_SIZE))
                     .line_height(px(LINE_HEIGHT))
                     .text_color(theme.popover_foreground)
+                    .children(leading)
                     .child(text)
                     .children(actions)
                     .child(close),
@@ -480,10 +565,10 @@ impl Toaster {
 impl Render for Toaster {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let had_toasts = !self.toasts.is_empty();
         self.toasts.retain(|t| !(t.closing && !t.animating(now)));
-        if had_toasts && self.toasts.is_empty() && self.quit_when_empty {
-            cx.quit();
+        if self.toasts.is_empty() {
+            // Nothing left to show. The next notification opens a new window.
+            window.remove_window();
         }
 
         let height = self.needed_height(now);
@@ -590,7 +675,7 @@ fn natural_height(spec: &ToastSpec, action_widths: &[f32], window: &Window) -> f
     let buttons: f32 = action_widths.iter().map(|width| width + CONTENT_GAP).sum::<f32>()
         + BUTTON_HEIGHT
         + CONTENT_GAP;
-    let text_width = WIDTH - 2. * PADDING - buttons;
+    let text_width = WIDTH - 2. * PADDING - buttons - spec.leading_width();
     let mut text_height = LINE_HEIGHT;
     if let Some(description) = &spec.description {
         let (lines, _) = measure(
@@ -603,7 +688,30 @@ fn natural_height(spec: &ToastSpec, action_widths: &[f32], window: &Window) -> f
         );
         text_height += 4. + lines as f32 * LINE_HEIGHT;
     }
-    2. * PADDING + text_height.max(BUTTON_HEIGHT)
+    let leading_height = if spec.image.is_some() { IMAGE_SIZE } else { 0. };
+    2. * PADDING + text_height.max(BUTTON_HEIGHT).max(leading_height)
+}
+
+/// Status icon of the shadcn toast `type` option.
+fn kind_icon(kind: Kind, id: u32, theme: &Theme) -> AnyElement {
+    let (path, color) = match kind {
+        Kind::Success => ("icons/circle-check.svg", theme.popover_foreground),
+        Kind::Info => ("icons/info.svg", theme.popover_foreground),
+        Kind::Warning => ("icons/triangle-alert.svg", theme.popover_foreground),
+        Kind::Error => ("icons/octagon-x.svg", theme.destructive),
+        Kind::Loading => ("icons/loader-circle.svg", theme.popover_foreground),
+    };
+    let icon = svg().path(path).flex_none().size(px(ICON_SIZE)).text_color(color);
+    if kind == Kind::Loading {
+        icon.with_animation(
+            ("spin", id as u64),
+            Animation::new(Duration::from_secs(1)).repeat(),
+            |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),
+        )
+        .into_any_element()
+    } else {
+        icon.into_any_element()
+    }
 }
 
 /// Number of lines and widest unwrapped line of `text`.
