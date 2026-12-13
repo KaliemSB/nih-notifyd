@@ -8,8 +8,9 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, ConnectionExt};
-use x11rb::protocol::xproto::{ClipOrdering, Rectangle};
+use x11rb::protocol::xproto::{AtomEnum, ClipOrdering, ConnectionExt as _, PropMode, Rectangle};
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 pub struct InputRegion {
     connection: RustConnection,
@@ -28,6 +29,7 @@ impl InputRegion {
             _ => return None,
         };
         let (connection, _) = x11rb::connect(None).ok()?;
+        disable_compositor_shadow(&connection, window);
         Some(Self { connection, window, current: None })
     }
 
@@ -61,4 +63,27 @@ impl InputRegion {
             self.current = Some(wanted);
         }
     }
+}
+
+/// Ask picom not to draw its own shadow around the window.
+///
+/// The compositor shadows the whole window rectangle, which is mostly transparent, so the
+/// shadow shows as a faint box around the stack. Toasts draw their own shadow instead.
+///
+/// picom only reads this property when its config has no `rules` block. With `rules`, the
+/// user needs `match = "class_g = 'nih-notifyd'"; shadow = false;`: GPUI maps the window
+/// before this runs, and picom evaluates rules at map time, so a rule on this property
+/// does not match.
+fn disable_compositor_shadow(connection: &RustConnection, window: u32) {
+    let Ok(Ok(atom)) = connection.intern_atom(false, b"_COMPTON_SHADOW").map(|c| c.reply()) else {
+        return;
+    };
+    let _ = connection.change_property32(
+        PropMode::REPLACE,
+        window,
+        atom.atom,
+        AtomEnum::CARDINAL,
+        &[0],
+    );
+    let _ = connection.flush();
 }

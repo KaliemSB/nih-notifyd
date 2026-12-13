@@ -48,11 +48,32 @@ It implements the
 - **X11.** There is no Wayland support.
 - **A compositor**, for example [picom](https://github.com/yshui/picom). Rounded corners,
   the stack and the shadow rely on transparency; without one they are drawn black.
+  See [picom shadows](#picom-shadows) if a faint box shows around the toasts.
 - **A GPU with Vulkan.** GPUI renders on the GPU.
 - **A font with real bold and italic faces.** GPUI treats a variable font as a single
   weight. [Geist](https://github.com/vercel/geist-font) (static files, not the variable
   one) is what shadcn/ui uses and what this was built with, and is picked first when
   installed. GeistMono Nerd Font also works; Inter and others work too.
+
+### picom shadows
+
+The toast window is larger than the toasts, to leave room for the stack to expand and
+animate, and the toasts draw their own shadow. picom does not know that most of the window
+is transparent: if it shadows the window, the shadow shows as a faint box around the stack.
+
+The daemon asks picom not to, by setting `_COMPTON_SHADOW = 0` on its window, which is
+enough for a config without a `rules` block. A config with `rules` ignores that property,
+so add this line inside the block and restart picom:
+
+```
+rules = (
+  { match = "class_g = 'nih-notifyd'"; shadow = false; },
+  # ...your other rules
+);
+```
+
+A rule on `_COMPTON_SHADOW = 0` instead does not work reliably: the property is set just
+after the window appears, and picom only evaluates rules once it does.
 
 ## Build
 

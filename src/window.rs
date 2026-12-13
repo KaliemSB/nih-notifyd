@@ -87,6 +87,8 @@ fn options(cx: &App, corner: Corner, margin: Insets) -> Option<WindowOptions> {
         show: true,
         kind: WindowKind::PopUp,
         is_movable: false,
+        // WM_CLASS, so compositor rules can match `class_g = 'nih-notifyd'`.
+        app_id: Some("nih-notifyd".into()),
         ..Default::default()
     })
 }
