@@ -184,8 +184,8 @@ impl Incoming {
             id,
             app_name: app_name.to_string(),
             app_icon: app_icon.to_string(),
-            summary: summary.to_string(),
-            body: body.to_string(),
+            summary: strip_bidi_controls(summary),
+            body: strip_bidi_controls(body),
             actions: buttons,
             default_action,
             urgency: hints
@@ -431,6 +431,16 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+/// Remove Unicode bidirectional formatting characters.
+///
+/// Discord wraps names in isolates (U+2068 … U+2069). They are invisible, but GPUI's text
+/// shaping draws a missing-glyph box for them when the font has no such glyph.
+fn strip_bidi_controls(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .collect()
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -448,6 +458,14 @@ pub mod tests {
 
     fn shown(actions: &[&str], hints: &HashMap<String, OwnedValue>, expire: i32) -> Notification {
         incoming(actions, hints, expire).present(&Config::default())
+    }
+
+    #[test]
+    fn bidi_controls_are_stripped() {
+        let summary = "\u{2068}Build Bot\u{2069} (\u{2068}#general\u{2069})";
+        let incoming = Incoming::from_dbus(7, "app", "", summary, "a\u{200E}b", &[], &HashMap::new(), -1);
+        assert_eq!(incoming.summary, "Build Bot (#general)");
+        assert_eq!(incoming.body, "ab");
     }
 
     #[test]
