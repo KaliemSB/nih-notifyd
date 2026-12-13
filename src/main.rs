@@ -115,6 +115,7 @@ fn demo_notifications() -> Vec<Notification> {
         id,
         summary: summary.into(),
         body: body.map(Into::into),
+        links: Vec::new(),
         actions: Vec::new(),
         default_action: false,
         kind: None,

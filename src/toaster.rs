@@ -6,15 +6,17 @@ use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Context, DispatchPhase, FontWeight, Hsla,
-    ImageSource, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, RenderImage, SharedString, TextRun, Transformation, Window, canvas,
+    Animation, AnimationExt, AnyElement, BoxShadow, Context, DispatchPhase, FontWeight,
+    HighlightStyle, Hsla, ImageSource, InteractiveText, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Pixels, Point, RenderImage, SharedString, StyledText, TextRun, Transformation,
+    UnderlineStyle, Window, canvas,
     div, hsla, img, percentage, point, prelude::*, px, relative, size, svg,
 };
 
 use smallvec::{SmallVec, smallvec};
 
 use crate::dbus::{CloseReason, Event, Request};
+use crate::markup::Link;
 use crate::notification::{Image, Kind, Notification};
 use crate::stack::{self, Geo, WIDTH};
 use crate::theme::Theme;
@@ -46,6 +48,8 @@ struct ToastAction {
 struct ToastSpec {
     title: SharedString,
     description: Option<SharedString>,
+    /// Clickable ranges of the description.
+    links: Vec<Link>,
     actions: Vec<ToastAction>,
     /// Whether clicking the toast invokes the notification's `default` action.
     default_action: bool,
@@ -72,6 +76,7 @@ impl From<Notification> for ToastSpec {
         Self {
             title: notification.summary.into(),
             description: notification.body.map(Into::into),
+            links: notification.links,
             actions: notification
                 .actions
                 .into_iter()
@@ -193,6 +198,8 @@ pub struct Toaster {
     expanded: bool,
     theme: Theme,
     swipe: Option<Swipe>,
+    /// Toast whose description has a link under the pointer.
+    hovered_link: Option<u32>,
     window_height: f32,
     /// Closures and invoked actions, reported back to the notification's sender.
     events: Sender<Event>,
@@ -200,7 +207,15 @@ pub struct Toaster {
 
 impl Toaster {
     pub fn new(theme: Theme, events: Sender<Event>) -> Self {
-        Self { toasts: Vec::new(), expanded: false, theme, swipe: None, window_height: 1., events }
+        Self {
+            toasts: Vec::new(),
+            expanded: false,
+            theme,
+            swipe: None,
+            hovered_link: None,
+            window_height: 1.,
+            events,
+        }
     }
 
     pub fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
@@ -342,7 +357,8 @@ impl Toaster {
             return;
         };
         let offset = (swipe.dx, swipe.dy);
-        let clicked = swipe.horizontal.is_none();
+        // A click on a link opens the link and nothing else.
+        let clicked = swipe.horizontal.is_none() && self.hovered_link != Some(swipe.id);
         let has_default_action =
             self.toasts.iter().any(|t| t.id == swipe.id && !t.closing && t.spec.default_action);
         if let Some(exit) = swipe.exit() {
@@ -495,10 +511,48 @@ impl Toaster {
                     .child(toast.spec.title.clone()),
             )
             .children(toast.spec.description.clone().map(|description| {
-                div()
-                    .text_color(theme.muted_foreground)
-                    .line_clamp(DESCRIPTION_MAX_LINES)
-                    .child(description)
+                let paragraph =
+                    div().text_color(theme.muted_foreground).line_clamp(DESCRIPTION_MAX_LINES);
+                if toast.spec.links.is_empty() || !interactive {
+                    return paragraph.child(description);
+                }
+
+                // shadcn links: foreground color, underlined.
+                let link_style = HighlightStyle {
+                    color: Some(theme.popover_foreground),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(theme.popover_foreground),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                };
+                let ranges: Vec<_> = toast.spec.links.iter().map(|link| link.range.clone()).collect();
+                let urls: Vec<_> = toast.spec.links.iter().map(|link| link.url.clone()).collect();
+                let text = StyledText::new(description)
+                    .with_highlights(ranges.iter().map(|range| (range.clone(), link_style)));
+                let this = cx.entity();
+                paragraph.child(
+                        InteractiveText::new(("description", id as u64), text)
+                            .on_click(ranges.clone(), move |index, _, cx| cx.open_url(&urls[index]))
+                            .on_hover(move |character, _, _, cx| {
+                                // The listener reports the character under the pointer.
+                                let on_link = character
+                                    .is_some_and(|index| ranges.iter().any(|range| range.contains(&index)));
+                                this.update(cx, |this, cx| {
+                                    let hovered = on_link.then_some(id);
+                                    // Only the toast that set the hover may clear it.
+                                    let changed = match hovered {
+                                        Some(_) => this.hovered_link != hovered,
+                                        None => this.hovered_link == Some(id),
+                                    };
+                                    if changed {
+                                        this.hovered_link = hovered;
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    )
             }))
             .children(toast.spec.progress.map(|percent| {
                 // shadcn Progress: a muted track with a primary indicator.

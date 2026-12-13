@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use zbus::zvariant::OwnedValue;
 
-use crate::markup;
+use crate::markup::{self, Link};
 
 /// Auto-dismiss delay when the sender leaves it up to the server.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,6 +86,8 @@ pub struct Notification {
     pub id: u32,
     pub summary: String,
     pub body: Option<String>,
+    /// Clickable ranges of the body.
+    pub links: Vec<Link>,
     /// Actions shown as buttons.
     pub actions: Vec<Action>,
     /// Whether clicking the toast itself invokes the `default` action.
@@ -147,11 +149,12 @@ impl Notification {
             _ => (!critical).then_some(DEFAULT_TIMEOUT),
         };
 
-        let body = markup::to_plain(body);
+        let body = markup::parse(body);
         Self {
             id,
             summary: markup::to_plain(summary),
-            body: (!body.is_empty()).then_some(body),
+            body: (!body.text.is_empty()).then_some(body.text),
+            links: body.links,
             actions: buttons,
             default_action,
             kind,
