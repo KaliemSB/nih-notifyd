@@ -34,6 +34,13 @@ const TEXT_SIZE: f32 = 14.;
 const BUTTON_TEXT_SIZE: f32 = 13.;
 const BUTTON_HEIGHT: f32 = 28.;
 const BUTTON_PADDING_X: f32 = 10.;
+/// Widest the action buttons may be, gaps included, and still sit beside the text. Wider
+/// sets (Discord sends three) go on rows of their own under the text.
+const INLINE_ACTIONS_MAX: f32 = 150.;
+/// Gap between action buttons on their own rows, and above the first row.
+const ACTION_GAP: f32 = 8.;
+/// Rows of action buttons shown at most; buttons past them are cut off.
+const ACTION_MAX_ROWS: usize = 2;
 const DESCRIPTION_MAX_LINES: usize = 4;
 /// Vertical gap between title, description and progress bar (`gap_1`).
 const TEXT_GAP: f32 = 4.;
@@ -145,14 +152,17 @@ impl ToastSpec {
 pub const EDGE_MARGIN: f32 = 16.;
 /// Room past the far end of the stack, where the drop shadow falls.
 const FAR_MARGIN: f32 = 28.;
-/// Tallest a toast gets: a title, a full description and a progress bar.
+/// Tallest a toast gets: a title, a full description, a progress bar and rows of actions.
 const MAX_TOAST_HEIGHT: f32 = 2. * PADDING
     + LINE_HEIGHT
     + TEXT_GAP
     + DESCRIPTION_MAX_LINES as f32 * LINE_HEIGHT
     + TEXT_GAP
     + PROGRESS_MARGIN
-    + PROGRESS_HEIGHT;
+    + PROGRESS_HEIGHT
+    + ACTION_GAP
+    + ACTION_MAX_ROWS as f32 * BUTTON_HEIGHT
+    + (ACTION_MAX_ROWS - 1) as f32 * ACTION_GAP;
 /// Tallest the expanded stack gets.
 const MAX_STACK_HEIGHT: f32 =
     stack::LIMIT as f32 * MAX_TOAST_HEIGHT + (stack::LIMIT - 1) as f32 * stack::GAP;
@@ -639,7 +649,7 @@ impl Toaster {
             )
             .children(toast.spec.description.clone().map(|description| {
                 let paragraph =
-                    div().text_color(theme.muted_foreground).line_clamp(DESCRIPTION_MAX_LINES);
+                    div().text_color(theme.muted_foreground).line_clamp(DESCRIPTION_MAX_LINES).text_ellipsis();
                 let highlights = description_highlights(&toast.spec, theme);
                 if highlights.is_empty() {
                     return paragraph.child(description);
@@ -692,12 +702,15 @@ impl Toaster {
                     )
             }));
 
+        let inline = actions_inline(&toast.action_widths);
+        let column_width = text_width(&toast.spec, &toast.action_widths);
         let actions = toast.spec.actions.iter().zip(&toast.action_widths).map(|(action, &width)| {
             let key = action.key.clone();
             div()
                 .id(SharedString::from(format!("action-{id}-{key}")))
                 .flex_none()
-                .w(px(width))
+                .w(px(width.min(column_width)))
+                .overflow_hidden()
                 .h(px(BUTTON_HEIGHT))
                 .flex()
                 .items_center()
@@ -717,11 +730,28 @@ impl Toaster {
                         .on_click(cx.listener(move |this, _, _, cx| this.invoke(id, &key, cx)))
                 })
         });
+        let (inline_actions, text) = if inline {
+            (Some(actions), text)
+        } else {
+            let rows = action_rows(&toast.action_widths, action_row_width(column_width)) as f32;
+            let row = div()
+                .mt(px(ACTION_GAP - TEXT_GAP))
+                .w(px(action_row_width(column_width)))
+                .h(px(rows * BUTTON_HEIGHT + (rows - 1.) * ACTION_GAP))
+                .overflow_hidden()
+                .flex()
+                .flex_wrap()
+                .gap(px(ACTION_GAP))
+                .children(actions);
+            (None, text.child(row))
+        };
 
         let close = div()
             .id(("close", id as u64))
             .flex_none()
             .size(px(BUTTON_HEIGHT))
+            // Centred on the title line when it sits beside the title.
+            .when(!inline, |close| close.mt(px((LINE_HEIGHT - BUTTON_HEIGHT) / 2.)))
             .flex()
             .items_center()
             .justify_center()
@@ -768,7 +798,8 @@ impl Toaster {
                     .w(px(WIDTH - 2.))
                     .h(px(toast.height - 2.))
                     .flex()
-                    .items_center()
+                    // With actions on rows of their own, image and close button sit by the title.
+                    .map(|row| if inline { row.items_center() } else { row.items_start() })
                     .gap(px(CONTENT_GAP))
                     .p(px(PADDING - 1.))
                     .opacity(geo.content_opacity)
@@ -777,7 +808,7 @@ impl Toaster {
                     .text_color(theme.popover_foreground)
                     .children(leading)
                     .child(text)
-                    .children(actions)
+                    .children(inline_actions.into_iter().flatten())
                     .child(close),
             )
             .into_any_element()
@@ -902,10 +933,7 @@ fn natural_height(
     font_family: &SharedString,
     window: &Window,
 ) -> f32 {
-    let buttons: f32 = action_widths.iter().map(|width| width + CONTENT_GAP).sum::<f32>()
-        + BUTTON_HEIGHT
-        + CONTENT_GAP;
-    let text_width = WIDTH - 2. * PADDING - buttons - spec.leading_width();
+    let text_width = text_width(spec, action_widths);
     let mut text_height = LINE_HEIGHT;
     if let Some(description) = &spec.description {
         let text = Measured {
@@ -921,8 +949,54 @@ fn natural_height(
     if spec.progress.is_some() {
         text_height += TEXT_GAP + PROGRESS_MARGIN + PROGRESS_HEIGHT;
     }
+    if !actions_inline(action_widths) {
+        let rows = action_rows(action_widths, action_row_width(text_width)) as f32;
+        text_height += ACTION_GAP + rows * BUTTON_HEIGHT + (rows - 1.) * ACTION_GAP;
+    }
     let leading_height = if spec.image.is_some() { IMAGE_SIZE } else { 0. };
     2. * PADDING + text_height.max(BUTTON_HEIGHT).max(leading_height)
+}
+
+/// Whether the action buttons fit beside the text, as in a shadcn toast, rather than on
+/// rows of their own under it.
+fn actions_inline(action_widths: &[f32]) -> bool {
+    let total: f32 = action_widths.iter().sum::<f32>()
+        + action_widths.len().saturating_sub(1) as f32 * CONTENT_GAP;
+    total <= INLINE_ACTIONS_MAX
+}
+
+/// Width of the text column: what the leading image or icon, inline action buttons and the
+/// close button leave.
+fn text_width(spec: &ToastSpec, action_widths: &[f32]) -> f32 {
+    let inline_buttons: f32 = if actions_inline(action_widths) {
+        action_widths.iter().map(|width| width + CONTENT_GAP).sum()
+    } else {
+        0.
+    };
+    let close = BUTTON_HEIGHT + CONTENT_GAP;
+    WIDTH - 2. * PADDING - spec.leading_width() - inline_buttons - close
+}
+
+/// Width of the rows of action buttons under the text. They also run under the close button,
+/// which moves up beside the title.
+fn action_row_width(text_width: f32) -> f32 {
+    text_width + BUTTON_HEIGHT + CONTENT_GAP
+}
+
+/// Rows the action buttons wrap onto at `width`, at least one and at most `ACTION_MAX_ROWS`.
+fn action_rows(action_widths: &[f32], width: f32) -> usize {
+    let mut rows = 1;
+    let mut used = 0.;
+    for &button in action_widths {
+        let button = button.min(width);
+        if used > 0. && used + ACTION_GAP + button > width {
+            rows += 1;
+            used = button;
+        } else {
+            used += if used > 0. { ACTION_GAP + button } else { button };
+        }
+    }
+    rows.min(ACTION_MAX_ROWS)
 }
 
 /// Status icon of the shadcn toast `type` option.
