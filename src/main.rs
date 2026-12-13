@@ -6,6 +6,7 @@ mod input_region;
 mod markup;
 mod notification;
 mod stack;
+mod struts;
 mod theme;
 mod toaster;
 
@@ -16,16 +17,21 @@ use async_channel::Sender;
 use gpui::{
     App, AssetSource, AsyncApp, Bounds, Font, FontStyle, FontWeight, QuitMode, SharedString,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, font, point,
-    prelude::*,
+    prelude::*, px,
 };
 use gpui_platform::application;
+use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt;
 
 use corner::Corner;
 use dbus::{Event, Request};
 use notification::{Action, Kind, Notification};
+use struts::Insets;
 use theme::Theme;
 use toaster::Toaster;
+
+/// Distance between the stack and the screen's edges or bars, unless `SHADUNST_MARGIN` says.
+const DEFAULT_MARGIN: f32 = 16.;
 
 /// How toasts look and where they go; the same for every window opened.
 #[derive(Clone)]
@@ -33,6 +39,8 @@ struct Settings {
     theme: Theme,
     font_family: SharedString,
     corner: Corner,
+    /// Distance kept between the stack and the screen's edges or bars.
+    margin: Insets,
 }
 
 struct Assets;
@@ -72,14 +80,35 @@ fn compositor_running() -> bool {
     check().unwrap_or(false)
 }
 
-/// Place the toast window flush in a corner of the primary display.
-fn window_options(cx: &App, corner: Corner) -> Option<WindowOptions> {
+/// Width of the X screen in device pixels.
+fn x11_screen_width() -> Option<f32> {
+    let (connection, screen) = x11rb::connect(None).ok()?;
+    Some(f32::from(connection.setup().roots[screen].width_in_pixels))
+}
+
+/// Place the toast window in a corner of the screen, so that the stack ends up `margin`
+/// away from the screen's edges, or from the bars along them.
+fn window_options(cx: &App, corner: Corner, margin: Insets) -> Option<WindowOptions> {
     let display = cx.primary_display()?;
     let screen = display.bounds();
     let window_size = toaster::window_size();
+
+    // Bars are measured in device pixels; GPUI's display is the whole X screen in logical ones.
+    let bars = struts::reserved_on_screen();
+    let scale = x11_screen_width().map_or(1., |width| width / f32::from(screen.size.width));
+    // The window already keeps the stack `EDGE_MARGIN` inside its own edges.
+    let inset = |bar: f32, margin: f32| px(bar / scale + margin - toaster::EDGE_MARGIN);
     let origin = point(
-        if corner.is_left() { screen.left() } else { screen.right() - window_size.width },
-        if corner.is_bottom() { screen.bottom() - window_size.height } else { screen.top() },
+        if corner.is_left() {
+            screen.left() + inset(bars.left, margin.left)
+        } else {
+            screen.right() - window_size.width - inset(bars.right, margin.right)
+        },
+        if corner.is_bottom() {
+            screen.bottom() - window_size.height - inset(bars.bottom, margin.bottom)
+        } else {
+            screen.top() + inset(bars.top, margin.top)
+        },
     );
     Some(WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size: window_size })),
@@ -138,8 +167,8 @@ async fn open_window(
     settings: Settings,
     events: Sender<Event>,
 ) -> Option<WindowHandle<Toaster>> {
-    let Settings { theme, font_family, corner } = settings;
-    let Some(options) = cx.update(|cx| window_options(cx, corner)) else {
+    let Settings { theme, font_family, corner, margin } = settings;
+    let Some(options) = cx.update(|cx| window_options(cx, corner, margin)) else {
         eprintln!("shadunst: no display to show notifications on");
         return None;
     };
@@ -211,6 +240,16 @@ fn main() {
         }),
         Err(_) => Corner::default(),
     };
+    let margin = match std::env::var("SHADUNST_MARGIN") {
+        Ok(text) => Insets::from_css(&text).unwrap_or_else(|| {
+            eprintln!(
+                "shadunst: cannot read margin {text:?}, using the default. \
+                 Give 1 to 4 numbers, as for CSS margin."
+            );
+            Insets::uniform(DEFAULT_MARGIN)
+        }),
+        Err(_) => Insets::uniform(DEFAULT_MARGIN),
+    };
     if !compositor_running() {
         eprintln!(
             "shadunst: no compositor found. Start one (for example picom); \
@@ -249,7 +288,7 @@ fn main() {
                 .detach();
         }
 
-        let settings = Settings { theme, font_family: choose_font(cx), corner };
+        let settings = Settings { theme, font_family: choose_font(cx), corner, margin };
 
         // The window only exists while there are toasts; it closes itself when the last one goes.
         cx.spawn(async move |cx| {

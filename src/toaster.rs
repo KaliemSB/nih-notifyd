@@ -111,9 +111,9 @@ impl ToastSpec {
     }
 }
 
-/// Distance from the stack to the two screen edges of its corner, and to the window's
-/// edges on its sides.
-const EDGE_MARGIN: f32 = 16.;
+/// Distance from the stack to the window's edges at its corner and on its sides: room for
+/// the drop shadow. Placing the window accounts for it.
+pub const EDGE_MARGIN: f32 = 16.;
 /// Room past the far end of the stack, where the drop shadow falls.
 const FAR_MARGIN: f32 = 28.;
 /// Tallest a toast gets: a title, a full description and a progress bar.
@@ -130,7 +130,7 @@ const MAX_STACK_HEIGHT: f32 =
 const WINDOW_WIDTH: f32 = WIDTH + 2. * EDGE_MARGIN;
 const WINDOW_HEIGHT: f32 = EDGE_MARGIN + MAX_STACK_HEIGHT + FAR_MARGIN;
 
-/// The window is as large as the stack can ever get and sits flush in its screen corner,
+/// The window is as large as the stack can ever get and stays put in its screen corner,
 /// so it never has to move or resize. Only the part showing toasts takes pointer input.
 pub fn window_size() -> Size<Pixels> {
     size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT))
