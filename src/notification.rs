@@ -12,7 +12,7 @@ use crate::markup::{self, Link, StyleRun};
 /// Auto-dismiss delay when the sender leaves it up to the server.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Vendor hint selecting a status icon: `success`, `info`, `warning`, `error` or `loading`.
-const KIND_HINT: &str = "x-shadunst-type";
+const KIND_HINT: &str = "x-nih-notifyd-type";
 /// Hints naming a stack tag, as accepted by dunst. Volume and brightness scripts written
 /// for dunst or Ubuntu's notify-osd use these to update one notification in place.
 const STACK_TAG_HINTS: [&str; 4] =
@@ -44,8 +44,8 @@ impl Kind {
         })
     }
 
-    /// Notifications carry no status type. Senders that know about shadunst name one
-    /// with the `x-shadunst-type` hint. For all others, derive one from what the
+    /// Notifications carry no status type. Senders that know about nih-notifyd name one
+    /// with the `x-nih-notifyd-type` hint. For all others, derive one from what the
     /// specification does define: the `category` hint first, since it is more specific,
     /// then urgency.
     fn infer(hint: Option<&str>, category: Option<&str>, urgency: Option<u8>) -> Option<Self> {
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn body_image_is_used_when_the_notification_has_no_other() {
-        let file = std::env::temp_dir().join(format!("shadunst-test-{}.png", std::process::id()));
+        let file = std::env::temp_dir().join(format!("nih-notifyd-test-{}.png", std::process::id()));
         std::fs::write(&file, b"not really a png").unwrap();
         let body = format!("<img src=\"file://{}\" alt=\"avatar\"/> <b>hello</b>", file.display());
         let notify = |hints: &HashMap<String, OwnedValue>| {

@@ -30,7 +30,7 @@ use struts::Insets;
 use theme::Theme;
 use toaster::Toaster;
 
-/// Distance between the stack and the screen's edges or bars, unless `SHADUNST_MARGIN` says.
+/// Distance between the stack and the screen's edges or bars, unless `NIH_NOTIFYD_MARGIN` says.
 const DEFAULT_MARGIN: f32 = 16.;
 
 /// How toasts look and where they go; the same for every window opened.
@@ -67,7 +67,7 @@ impl AssetSource for Assets {
 }
 
 /// Whether a compositing manager (picom, ...) runs on the default X screen.
-/// shadunst needs one: rounded corners, the stack and the shadow rely on transparency.
+/// nih-notifyd needs one: rounded corners, the stack and the shadow rely on transparency.
 fn compositor_running() -> bool {
     let check = || -> Result<bool, Box<dyn std::error::Error>> {
         let (connection, screen) = x11rb::connect(None)?;
@@ -123,7 +123,7 @@ fn window_options(cx: &App, corner: Corner, margin: Insets) -> Option<WindowOpti
     })
 }
 
-/// Pick the font for toast text: `SHADUNST_FONT` if set, otherwise the system UI font,
+/// Pick the font for toast text: `NIH_NOTIFYD_FONT` if set, otherwise the system UI font,
 /// unless it cannot render bold and italic.
 ///
 /// GPUI sees a variable font as a single face per file, so a family shipped that way
@@ -136,11 +136,11 @@ fn choose_font(cx: &App) -> SharedString {
 
     let text_system = cx.text_system();
     let installed = text_system.all_font_names();
-    if let Ok(family) = std::env::var("SHADUNST_FONT") {
+    if let Ok(family) = std::env::var("NIH_NOTIFYD_FONT") {
         if installed.contains(&family) {
             return family.into();
         }
-        eprintln!("shadunst: font {family:?} is not installed, using the default");
+        eprintln!("nih-notifyd: font {family:?} is not installed, using the default");
     }
 
     let has_styles = |family: &str| {
@@ -169,7 +169,7 @@ async fn open_window(
 ) -> Option<WindowHandle<Toaster>> {
     let Settings { theme, font_family, corner, margin } = settings;
     let Some(options) = cx.update(|cx| window_options(cx, corner, margin)) else {
-        eprintln!("shadunst: no display to show notifications on");
+        eprintln!("nih-notifyd: no display to show notifications on");
         return None;
     };
     let opened = cx
@@ -181,7 +181,7 @@ async fn open_window(
             })
         })
         .await;
-    opened.inspect_err(|error| eprintln!("shadunst: failed to open window: {error}")).ok()
+    opened.inspect_err(|error| eprintln!("nih-notifyd: failed to open window: {error}")).ok()
 }
 
 /// Sample notifications for `--demo`, exercising each part of a toast.
@@ -228,22 +228,22 @@ fn demo_notifications() -> Vec<Notification> {
 
 fn main() {
     let demo = std::env::args().any(|argument| argument == "--demo");
-    let theme = match std::env::var("SHADUNST_THEME").as_deref() {
+    let theme = match std::env::var("NIH_NOTIFYD_THEME").as_deref() {
         Ok("light") => Theme::light(),
         _ => Theme::dark(),
     };
-    let corner = match std::env::var("SHADUNST_CORNER") {
+    let corner = match std::env::var("NIH_NOTIFYD_CORNER") {
         Ok(name) => Corner::parse(&name).unwrap_or_else(|| {
             let names = Corner::NAMES.join(", ");
-            eprintln!("shadunst: unknown corner {name:?}, using the default. Corners: {names}");
+            eprintln!("nih-notifyd: unknown corner {name:?}, using the default. Corners: {names}");
             Corner::default()
         }),
         Err(_) => Corner::default(),
     };
-    let margin = match std::env::var("SHADUNST_MARGIN") {
+    let margin = match std::env::var("NIH_NOTIFYD_MARGIN") {
         Ok(text) => Insets::from_css(&text).unwrap_or_else(|| {
             eprintln!(
-                "shadunst: cannot read margin {text:?}, using the default. \
+                "nih-notifyd: cannot read margin {text:?}, using the default. \
                  Give 1 to 4 numbers, as for CSS margin."
             );
             Insets::uniform(DEFAULT_MARGIN)
@@ -252,7 +252,7 @@ fn main() {
     };
     if !compositor_running() {
         eprintln!(
-            "shadunst: no compositor found. Start one (for example picom); \
+            "nih-notifyd: no compositor found. Start one (for example picom); \
              without it the transparent parts of the toasts are drawn black."
         );
     }
@@ -281,7 +281,7 @@ fn main() {
             cx.background_executor()
                 .spawn(async move {
                     if let Err(error) = dbus::serve(requests, outgoing).await {
-                        eprintln!("shadunst: cannot serve notifications on the session bus: {error}");
+                        eprintln!("nih-notifyd: cannot serve notifications on the session bus: {error}");
                         std::process::exit(1);
                     }
                 })

@@ -82,7 +82,7 @@ impl Server {
     }
 
     fn get_server_information(&self) -> (&'static str, &'static str, &'static str, &'static str) {
-        ("shadunst", "shadunst", env!("CARGO_PKG_VERSION"), "1.2")
+        ("nih-notifyd", "nih-notifyd", env!("CARGO_PKG_VERSION"), "1.2")
     }
 
     #[zbus(signal)]
@@ -112,7 +112,7 @@ pub async fn serve(requests: Sender<Request>, events: Receiver<Event>) -> zbus::
             Event::ActionInvoked { id, key } => Server::action_invoked(emitter, id, &key).await,
         };
         if let Err(error) = sent {
-            eprintln!("shadunst: failed to emit signal: {error}");
+            eprintln!("nih-notifyd: failed to emit signal: {error}");
         }
     }
     Ok(())
