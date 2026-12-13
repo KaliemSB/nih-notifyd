@@ -25,6 +25,7 @@ pub async fn open(
 ) -> Option<WindowHandle<Toaster>> {
     let corner = config.corner;
     let theme = config.palette;
+    let idle_threshold = config.idle_threshold;
     let (options, font_family) = cx.update(|cx| {
         (options(cx, corner, config.margin), choose_font(cx, config.font.as_deref()))
     });
@@ -35,7 +36,7 @@ pub async fn open(
     let opened = cx
         .open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut toaster = Toaster::new(theme, font_family, corner, commands);
+                let mut toaster = Toaster::new(theme, font_family, corner, idle_threshold, commands);
                 toaster.add(notification, window, cx);
                 toaster
             })

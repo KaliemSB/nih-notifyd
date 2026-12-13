@@ -18,6 +18,7 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::corner::Corner;
 use crate::daemon::{CloseReason, Command, ToastEvent};
+use crate::desktop;
 use crate::input_region::InputRegion;
 use crate::markup::{Link, Style, StyleRun};
 use crate::notification::{Image, Kind, Notification};
@@ -79,6 +80,8 @@ struct ToastSpec {
     timeout: Option<Duration>,
     /// Colors a rule set for this toast, in place of the theme's.
     colors: Colors,
+    /// Transient notifications expire even while the user is away, as in dunst.
+    expires_while_away: bool,
 }
 
 impl From<Notification> for ToastSpec {
@@ -108,6 +111,7 @@ impl From<Notification> for ToastSpec {
             stack_tag: notification.stack_tag,
             timeout: notification.timeout,
             colors: notification.colors,
+            expires_while_away: notification.transient,
         }
     }
 }
@@ -278,6 +282,8 @@ pub struct Toaster {
     input_region: Option<InputRegion>,
     /// Closures and invoked actions, reported back to the notification's sender.
     events: Sender<Command>,
+    /// No toast expires while the user has been away from mouse and keyboard this long.
+    idle_threshold: Option<Duration>,
 }
 
 /// What the daemon asks of the toast window.
@@ -300,6 +306,7 @@ impl Toaster {
         theme: Theme,
         font_family: SharedString,
         corner: Corner,
+        idle_threshold: Option<Duration>,
         events: Sender<Command>,
     ) -> Self {
         Self {
@@ -312,6 +319,7 @@ impl Toaster {
             corner,
             input_region: None,
             events,
+            idle_threshold,
         }
     }
 
@@ -572,13 +580,60 @@ impl Toaster {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(remaining).await;
             this.update(cx, |this, cx| {
-                let still_due =
-                    this.toasts.iter().any(|t| t.id == id && t.timer_generation == generation);
-                if still_due {
+                let due = this.toasts.iter().find(|t| t.id == id && t.timer_generation == generation);
+                let Some(toast) = due else {
+                    return;
+                };
+                if !toast.spec.expires_while_away && this.user_away() {
+                    this.wait_for_user(id, cx);
+                } else {
                     this.dismiss(id, Exit::Edge, (0., 0.), Some(CloseReason::Expired), cx);
                 }
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Whether the user has been away from mouse and keyboard for the idle threshold.
+    fn user_away(&self) -> bool {
+        self.idle_threshold
+            .is_some_and(|threshold| desktop::idle_time().is_some_and(|idle| idle >= threshold))
+    }
+
+    /// Keep a toast that would have expired while the user was away, and give it its whole
+    /// timeout again once they are back, so it is seen.
+    fn wait_for_user(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id && !t.closing) else {
+            return;
+        };
+        toast.remaining = toast.spec.timeout;
+        toast.deadline = None;
+        toast.timer_generation += 1;
+        let generation = toast.timer_generation;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let back = this.update(cx, |this, cx| {
+                    let waiting =
+                        this.toasts.iter().any(|t| t.id == id && t.timer_generation == generation);
+                    if !waiting {
+                        // Replaced, closed, or its countdown restarted some other way.
+                        return true;
+                    }
+                    if this.user_away() {
+                        return false;
+                    }
+                    // Hovering holds every countdown; leaving the stack starts them all.
+                    if !this.expanded {
+                        this.start_countdown(id, cx);
+                    }
+                    true
+                });
+                if back.unwrap_or(true) {
+                    return;
+                }
+            }
         })
         .detach();
     }

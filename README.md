@@ -45,6 +45,11 @@ It implements the
   and polybar.
 - History, pausing with levels, and rules that filter and modify notifications,
   run scripts, or hide them.
+- Fullscreen awareness: per urgency or rule, notifications show over a fullscreen
+  window, wait until it leaves fullscreen (`delay`), or also hide what is already shown
+  (`pushback`).
+- Nothing expires while you are away: after `idle_threshold` seconds without input,
+  toasts stay until you are back.
 - `nih-notifyctl` to control it from the command line or key bindings, and a D-Bus
   interface a status bar can watch.
 
@@ -278,7 +283,6 @@ Compared to dunst, and in general:
 
 - No Wayland, and nothing without a compositor.
 - Multiple monitors are treated as one big screen.
-- Notifications show over fullscreen windows and expire while you are away.
 - No context menu, no configurable mouse buttons, no duplicate stacking.
 - The configuration file is not watched; reloading is manual.
 - Rule wildcards support `*` and `?` only.

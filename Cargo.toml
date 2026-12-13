@@ -9,7 +9,7 @@ repository = "https://github.com/KaliemSB/nih-notifyd"
 [dependencies]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11"] }
-x11rb = { version = "0.13", features = ["shape"] }
+x11rb = { version = "0.13", features = ["shape", "screensaver"] }
 raw-window-handle = "0.6"
 zbus = "5"
 async-channel = "2"

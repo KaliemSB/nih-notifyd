@@ -58,6 +58,29 @@ impl Urgency {
     }
 }
 
+/// What happens to a notification while the focused window is fullscreen, as in dunst.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fullscreen {
+    /// Shown as usual, on top of the fullscreen window.
+    #[default]
+    Show,
+    /// Held back until the window leaves fullscreen; a toast already shown stays.
+    Delay,
+    /// Held back, and a toast already shown is taken off the screen until then too.
+    Pushback,
+}
+
+impl Fullscreen {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "show" => Some(Self::Show),
+            "delay" => Some(Self::Delay),
+            "pushback" => Some(Self::Pushback),
+            _ => None,
+        }
+    }
+}
+
 /// Status icon shown next to the text, as in the shadcn toast `type` option.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -289,6 +312,7 @@ impl Incoming {
             skip_display: modifiers.skip_display.unwrap_or(false),
             history_ignore: modifiers.history_ignore.unwrap_or(false),
             override_pause_level: modifiers.override_pause_level.unwrap_or(0),
+            fullscreen: modifiers.fullscreen.unwrap_or_default(),
             script: modifiers.script,
             received: self.received,
         }
@@ -333,6 +357,7 @@ pub struct Notification {
     pub history_ignore: bool,
     /// Shown while the pause level is at or below this.
     pub override_pause_level: u32,
+    pub fullscreen: Fullscreen,
     /// Program to run when the notification is shown.
     pub script: Option<String>,
     pub received: SystemTime,

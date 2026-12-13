@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::corner::Corner;
-use crate::notification::{Incoming, Kind, Urgency};
+use crate::notification::{Fullscreen, Incoming, Kind, Urgency};
 use crate::rules::{Colors, Filters, Modifiers, Pattern, Rule, parse_color};
 use crate::theme::Theme;
 use crate::struts::Insets;
@@ -36,6 +36,8 @@ pub struct Config {
     pub history_length: usize,
     /// Whether notifications brought back from history stay until closed.
     pub sticky_history: bool,
+    /// Toasts do not expire while the user has been away from mouse and keyboard this long.
+    pub idle_threshold: Option<Duration>,
     /// Run scripts for notifications that are not shown as well.
     pub always_run_script: bool,
     pub title_format: String,
@@ -54,6 +56,7 @@ impl Default for Config {
             font: None,
             history_length: 20,
             sticky_history: true,
+            idle_threshold: Some(Duration::from_secs(120)),
             always_run_script: false,
             title_format: "%s".to_string(),
             body_format: "%b".to_string(),
@@ -186,6 +189,12 @@ impl Config {
             font: file.font.filter(|font| !font.is_empty()),
             history_length: file.history_length.unwrap_or(defaults.history_length),
             sticky_history: file.sticky_history.unwrap_or(defaults.sticky_history),
+            idle_threshold: match file.idle_threshold {
+                None => defaults.idle_threshold,
+                Some(0.) => None,
+                Some(seconds) if seconds > 0. && seconds.is_finite() => Some(Duration::from_secs_f64(seconds)),
+                Some(_) => return Err("idle_threshold: expected seconds, 0 or more".to_string()),
+            },
             always_run_script: file.always_run_script.unwrap_or(defaults.always_run_script),
             title_format: file.title_format.unwrap_or(defaults.title_format),
             body_format: file.body_format.unwrap_or(defaults.body_format),
@@ -228,6 +237,7 @@ struct File {
     font: Option<String>,
     history_length: Option<usize>,
     sticky_history: Option<bool>,
+    idle_threshold: Option<f64>,
     regex: Option<bool>,
     always_run_script: Option<bool>,
     title_format: Option<String>,
@@ -303,6 +313,7 @@ struct Entry {
     set_transient: Option<bool>,
     script: Option<String>,
     override_pause_level: Option<u32>,
+    fullscreen: Option<String>,
 }
 
 impl Entry {
@@ -370,6 +381,15 @@ impl Entry {
         if self.override_pause_level.is_some_and(|level| level > 100) {
             return Err(format!("{place}: override_pause_level: expected 0 to 100"));
         }
+        let fullscreen = self
+            .fullscreen
+            .as_deref()
+            .map(|name| {
+                Fullscreen::parse(name).ok_or_else(|| {
+                    format!("{place}: fullscreen: unknown value {name:?}, expected show, delay or pushback")
+                })
+            })
+            .transpose()?;
 
         Ok(Modifiers {
             timeout: seconds(self.timeout, "timeout")?,
@@ -393,6 +413,7 @@ impl Entry {
             set_transient: self.set_transient,
             script: self.script.clone(),
             override_pause_level: self.override_pause_level,
+            fullscreen,
         })
     }
 }
@@ -614,5 +635,28 @@ mod tests {
         let n = incoming(&[], &HashMap::new(), -1).present(&defaulted);
         assert_eq!(n.image, Some(crate::notification::Image::File(file.clone())));
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn idle_threshold_is_seconds_or_off() {
+        assert_eq!(Config::default().idle_threshold, Some(Duration::from_secs(120)));
+        assert_eq!(config("idle_threshold = 30").idle_threshold, Some(Duration::from_secs(30)));
+        assert_eq!(config("idle_threshold = 0").idle_threshold, None);
+        assert!(error("idle_threshold = -1").starts_with("idle_threshold: "));
+    }
+
+    #[test]
+    fn fullscreen_comes_from_urgency_and_rules() {
+        let config = config(
+            "[urgency.normal]\nfullscreen = \"delay\"\n\
+             [[rule]]\nname = \"games\"\nappname = \"app\"\nfullscreen = \"pushback\"",
+        );
+        let n = incoming(&[], &HashMap::new(), -1).present(&config);
+        assert_eq!(n.fullscreen, Fullscreen::Pushback);
+        let mut quiet = config.clone();
+        quiet.set_rule_enabled("games", Some(false));
+        assert_eq!(incoming(&[], &HashMap::new(), -1).present(&quiet).fullscreen, Fullscreen::Delay);
+        assert_eq!(incoming(&[], &HashMap::new(), -1).present(&Config::default()).fullscreen, Fullscreen::Show);
+        assert!(error("[[rule]]\nname = \"r\"\nfullscreen = \"hide\"").contains("expected show, delay or pushback"));
     }
 }

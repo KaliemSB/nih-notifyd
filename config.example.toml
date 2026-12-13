@@ -55,6 +55,11 @@ history_length = 20
 # closed. When false it times out again like the first time.
 sticky_history = true
 
+# Seconds without mouse or keyboard input after which toasts stop expiring: what arrives
+# while you are away is still there when you come back, and then gets its whole timeout.
+# Transient notifications expire anyway. 0 turns this off.
+idle_threshold = 120
+
 # Text of a toast's title and body. Placeholders:
 #   %a application name    %s summary    %b body
 #   %i icon name or path   %I icon name without its directory
@@ -79,12 +84,15 @@ always_run_script = false
 
 [urgency.low]
 # timeout = 5
+# fullscreen = "pushback"
 
 [urgency.normal]
 # timeout = 5
+# fullscreen = "delay"
 
 [urgency.critical]
 # timeout = 0
+# fullscreen = "show"
 # background = "#450a0a"
 # foreground = "#fef2f2"
 # frame_color = "#7f1d1d"
@@ -117,6 +125,10 @@ always_run_script = false
 #   override_pause_level
 #                      0 to 100; the notification is shown while the pause level is at or
 #                      below this. 100 gets through `nih-notifyctl set-paused true`.
+#   fullscreen         what happens while the focused window is fullscreen (a game, a
+#                      video): show (the default) shows it anyway, delay holds it until
+#                      the window leaves fullscreen, pushback also takes it off the
+#                      screen if it was already shown
 #   script             program to run when the notification is shown. It gets the
 #                      application name, summary, body, icon and urgency as arguments,
 #                      and NIH_NOTIFYD_* variables in its environment.

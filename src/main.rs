@@ -4,6 +4,7 @@ mod config;
 mod corner;
 mod daemon;
 mod dbus;
+mod desktop;
 mod format;
 mod input_region;
 mod markup;
@@ -219,6 +220,11 @@ fn main() {
                 }
             })
             .detach();
+
+        let to_daemon = commands.clone();
+        desktop::watch_fullscreen(move |fullscreen| {
+            to_daemon.send_blocking(Command::Fullscreen(fullscreen)).ok();
+        });
 
         let daemon = Daemon::new(config, config_path, state, signals, commands);
         cx.spawn(async move |cx| daemon.run(inbox, cx).await).detach();

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use regex::Regex;
 
-use crate::notification::{Incoming, Kind, Urgency};
+use crate::notification::{Fullscreen, Incoming, Kind, Urgency};
 
 /// A color as red, green, blue and alpha.
 pub type Rgba = [u8; 4];
@@ -142,6 +142,7 @@ pub struct Modifiers {
     pub set_transient: Option<bool>,
     pub script: Option<String>,
     pub override_pause_level: Option<u32>,
+    pub fullscreen: Option<Fullscreen>,
 }
 
 impl Modifiers {
@@ -171,6 +172,7 @@ impl Modifiers {
         lay(&mut self.set_transient, &other.set_transient);
         lay(&mut self.script, &other.script);
         lay(&mut self.override_pause_level, &other.override_pause_level);
+        lay(&mut self.fullscreen, &other.fullscreen);
     }
 }
 

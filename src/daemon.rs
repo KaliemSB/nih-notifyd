@@ -10,7 +10,7 @@ use async_channel::{Receiver, Sender};
 use gpui::{AsyncApp, WindowHandle};
 
 use crate::config::Config;
-use crate::notification::{Incoming, Notification};
+use crate::notification::{Fullscreen, Incoming, Notification};
 use crate::script;
 use crate::toaster::{ToastCommand, Toaster};
 use crate::window;
@@ -34,6 +34,8 @@ pub enum Command {
     Close(u32),
     Control(Control),
     Toast(ToastEvent),
+    /// The focused window became fullscreen, or stopped being.
+    Fullscreen(bool),
 }
 
 /// What the user asks for, through `nih-notifyctl`, D-Bus or a signal.
@@ -93,12 +95,14 @@ pub struct Daemon {
     window: Option<WindowHandle<Toaster>>,
     /// Notifications on screen, oldest first.
     displayed: Vec<Notification>,
-    /// Held back while paused, oldest first.
+    /// Held back while paused or behind a fullscreen window, oldest first.
     waiting: VecDeque<Notification>,
     /// Closed notifications, oldest first.
     history: VecDeque<Notification>,
     /// A notification is shown while its own `override_pause_level` is at least this.
     pause_level: u32,
+    /// Whether the focused window is fullscreen.
+    fullscreen: bool,
     state: SharedState,
     signals: Sender<Signal>,
     /// Handed to the toast window, so its events come back as commands.
@@ -121,6 +125,7 @@ impl Daemon {
             waiting: VecDeque::new(),
             history: VecDeque::new(),
             pause_level: 0,
+            fullscreen: false,
             state,
             signals,
             commands,
@@ -134,6 +139,10 @@ impl Daemon {
                 Command::Close(id) => self.close(id, cx).await,
                 Command::Control(control) => self.control(control, cx).await,
                 Command::Toast(event) => self.toast_event(event),
+                Command::Fullscreen(fullscreen) => {
+                    self.fullscreen = fullscreen;
+                    self.rebalance(cx).await;
+                }
             }
             self.publish_state();
         }
@@ -149,8 +158,8 @@ impl Daemon {
 
         if notification.skip_display {
             self.remember(notification);
-        } else if notification.override_pause_level < self.pause_level {
-            // Paused: keep it for later, in place of an older version of itself.
+        } else if !self.gate().may_appear(&notification) {
+            // Paused or fullscreen: keep it for later, in place of an older version of itself.
             match self.waiting.iter().position(|held| replaces(&notification, held)) {
                 Some(index) => self.waiting[index] = notification,
                 None => self.waiting.push_back(notification),
@@ -261,26 +270,34 @@ impl Daemon {
     }
 
     async fn set_pause_level(&mut self, level: u32, cx: &mut AsyncApp) {
-        let previous = std::mem::replace(&mut self.pause_level, level);
-        if level > previous {
-            // Take what is no longer allowed off the screen; it comes back when unpaused.
-            let (stay, hide): (Vec<_>, Vec<_>) =
-                self.displayed.drain(..).partition(|shown| shown.override_pause_level >= level);
-            self.displayed = stay;
-            if !hide.is_empty() {
-                let ids = hide.iter().map(|hidden| hidden.id).collect();
-                for notification in hide.into_iter().rev() {
-                    self.waiting.push_front(notification);
-                }
-                self.to_toaster(ToastCommand::Withdraw(ids), cx).await;
+        self.pause_level = level;
+        self.rebalance(cx).await;
+    }
+
+    fn gate(&self) -> Gate {
+        Gate { pause_level: self.pause_level, fullscreen: self.fullscreen }
+    }
+
+    /// After the pause level or fullscreen changed: take off the screen what may no longer
+    /// stay there, and show what was held back and may now appear.
+    async fn rebalance(&mut self, cx: &mut AsyncApp) {
+        let gate = self.gate();
+        let (stay, hide): (Vec<_>, Vec<_>) =
+            self.displayed.drain(..).partition(|shown| gate.may_stay(shown));
+        self.displayed = stay;
+        if !hide.is_empty() {
+            let ids = hide.iter().map(|hidden| hidden.id).collect();
+            for notification in hide.into_iter().rev() {
+                self.waiting.push_front(notification);
             }
-        } else if level < previous {
-            let (ready, held): (Vec<_>, Vec<_>) =
-                self.waiting.drain(..).partition(|held| held.override_pause_level >= level);
-            self.waiting = held.into();
-            for notification in ready {
-                self.show(notification, cx).await;
-            }
+            self.to_toaster(ToastCommand::Withdraw(ids), cx).await;
+        }
+
+        let (ready, held): (Vec<_>, Vec<_>) =
+            self.waiting.drain(..).partition(|held| gate.may_appear(held));
+        self.waiting = held.into();
+        for notification in ready {
+            self.show(notification, cx).await;
         }
     }
 
@@ -347,6 +364,27 @@ impl Daemon {
     }
 }
 
+/// What decides whether notifications are let onto the screen.
+#[derive(Clone, Copy)]
+struct Gate {
+    pause_level: u32,
+    fullscreen: bool,
+}
+
+impl Gate {
+    /// Whether a notification may be shown now, arriving or coming back.
+    fn may_appear(self, notification: &Notification) -> bool {
+        notification.override_pause_level >= self.pause_level
+            && !(self.fullscreen && notification.fullscreen != Fullscreen::Show)
+    }
+
+    /// Whether a toast already on screen may stay there.
+    fn may_stay(self, notification: &Notification) -> bool {
+        notification.override_pause_level >= self.pause_level
+            && !(self.fullscreen && notification.fullscreen == Fullscreen::Pushback)
+    }
+}
+
 /// Whether `new` takes the place of `old`: the same id, or the same application and stack tag.
 fn replaces(new: &Notification, old: &Notification) -> bool {
     new.id == old.id || (new.stack_tag.is_some() && new.stack_tag == old.stack_tag)
@@ -362,4 +400,44 @@ fn history_entry(notification: &Notification) -> HistoryEntry {
         notification.urgency.name().to_string(),
         received as i64,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notification::tests::incoming;
+    use std::collections::HashMap;
+
+    fn notification(fullscreen: Fullscreen, override_pause_level: u32) -> Notification {
+        let mut n = incoming(&[], &HashMap::new(), -1).present(&Config::default());
+        n.fullscreen = fullscreen;
+        n.override_pause_level = override_pause_level;
+        n
+    }
+
+    #[test]
+    fn fullscreen_holds_delay_and_pushback_but_only_pushback_leaves() {
+        let windowed = Gate { pause_level: 0, fullscreen: false };
+        let fullscreen = Gate { pause_level: 0, fullscreen: true };
+        for policy in [Fullscreen::Show, Fullscreen::Delay, Fullscreen::Pushback] {
+            assert!(windowed.may_appear(&notification(policy, 0)));
+            assert!(windowed.may_stay(&notification(policy, 0)));
+        }
+        assert!(fullscreen.may_appear(&notification(Fullscreen::Show, 0)));
+        assert!(!fullscreen.may_appear(&notification(Fullscreen::Delay, 0)));
+        assert!(!fullscreen.may_appear(&notification(Fullscreen::Pushback, 0)));
+        assert!(fullscreen.may_stay(&notification(Fullscreen::Delay, 0)));
+        assert!(!fullscreen.may_stay(&notification(Fullscreen::Pushback, 0)));
+    }
+
+    #[test]
+    fn pausing_and_fullscreen_both_have_to_allow_it() {
+        let paused = Gate { pause_level: 50, fullscreen: false };
+        assert!(!paused.may_appear(&notification(Fullscreen::Show, 10)));
+        assert!(!paused.may_stay(&notification(Fullscreen::Show, 10)));
+        assert!(paused.may_appear(&notification(Fullscreen::Show, 60)));
+        let both = Gate { pause_level: 50, fullscreen: true };
+        assert!(!both.may_appear(&notification(Fullscreen::Delay, 60)));
+        assert!(both.may_appear(&notification(Fullscreen::Show, 60)));
+    }
 }
