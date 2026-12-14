@@ -19,7 +19,7 @@ mod window;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_signal::{Signal as UnixSignal, Signals};
@@ -38,7 +38,9 @@ Usage: nih-notifyd [OPTIONS]
 
 Options:
   -c, --config PATH  Read this configuration file instead of
-                     $XDG_CONFIG_HOME/nih-notifyd/config.toml
+                     $XDG_CONFIG_HOME/nih/notifyd/config.toml. The file
+                     shared by the nih programs, $XDG_CONFIG_HOME/nih/config.toml,
+                     is read either way
       --demo         Show sample notifications instead of serving D-Bus
   -h, --help         Print this help
   -V, --version      Print the version
@@ -158,6 +160,15 @@ fn demo_notifications() -> Vec<Incoming> {
 fn main() {
     let arguments = arguments();
     let config_path = arguments.config.unwrap_or_else(Config::default_path);
+    // Up to 0.3.0 the configuration was in ~/.config/nih-notifyd; it is no longer read.
+    let old_path = Config::default_path().parent().and_then(Path::parent).map(|nih| nih.with_file_name("nih-notifyd"));
+    if let Some(old) = old_path.filter(|old| old.join("config.toml").exists() && !config_path.exists()) {
+        eprintln!(
+            "nih-notifyd: {} is no longer read; move it to {}",
+            old.join("config.toml").display(),
+            config_path.display()
+        );
+    }
     // A configuration with a mistake is not half-applied: say what is wrong and stop.
     let config = Config::load(&config_path).unwrap_or_else(|error| fail(&error));
     if !compositor_running() {

@@ -1,7 +1,11 @@
 # nih-notifyd configuration.
 #
-# Copy to ~/.config/nih-notifyd/config.toml (or $XDG_CONFIG_HOME/nih-notifyd/config.toml).
+# Copy to ~/.config/nih/notifyd/config.toml (or $XDG_CONFIG_HOME/nih/notifyd/config.toml).
 # Every setting is optional; what is shown here is the default unless noted.
+#
+# theme, theme_file, [colors] and font can also go in ~/.config/nih/config.toml, which
+# every nih program reads (nih-notifyd, nih-menu): one theme for all of them. Set here,
+# they override the shared ones; [colors] go on top of the shared [colors] one by one.
 # After editing, apply with `nih-notifyctl reload` or by sending SIGHUP. Appearance and
 # placement take effect with the next notification that opens the toast window.
 
@@ -25,7 +29,7 @@ theme = "dark"
 # any CSS format, including the Tailwind 3 style `240 10% 4%` and Tailwind 4's oklch().
 # Variables the toast does not use (charts, sidebar, fonts) are ignored.
 # `~/` is your home directory; a relative path starts from this file's directory.
-# theme_file = "~/.config/nih-notifyd/theme.css"
+# theme_file = "~/.config/nih/theme.css"
 
 # Single variables, laid over the built-in theme and the theme file. The toast uses:
 #   popover              toast background

@@ -1,7 +1,13 @@
-//! The configuration file: `$XDG_CONFIG_HOME/nih-notifyd/config.toml`.
+//! The configuration: two files in `$XDG_CONFIG_HOME/nih/`.
 //!
-//! See `config.example.toml` for every option. A missing file means defaults; a file
-//! that cannot be read is an error, so a typo never silently changes behavior.
+//! - `nih/config.toml`, shared by the nih programs: theme, theme file, colors and font.
+//! - `nih/notifyd/config.toml`, the daemon's own: the same four, which override the
+//!   shared ones, and everything else.
+//!
+//! The palette is built in layers: the built-in theme, the shared theme file, the shared
+//! colors, the daemon's theme file, the daemon's colors. See `config.example.toml` for
+//! every option. A missing file means defaults; a file that cannot be read is an error,
+//! so a typo never silently changes behavior.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,15 +18,8 @@ use serde::Deserialize;
 use crate::corner::Corner;
 use crate::notification::{Fullscreen, Incoming, Kind, Urgency};
 use crate::rules::{Colors, Filters, Modifiers, Pattern, Rule, parse_color};
-use crate::theme::Theme;
+use crate::theme::{Layer, Theme};
 use crate::struts::Insets;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum ThemeName {
-    #[default]
-    Dark,
-    Light,
-}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -76,34 +75,152 @@ fn resolve_path(path: &str, directory: Option<&Path>) -> PathBuf {
     }
 }
 
+/// The shared file: only what every nih program uses.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct SharedFile {
+    theme: Option<String>,
+    theme_file: Option<String>,
+    colors: BTreeMap<String, String>,
+    font: Option<String>,
+}
+
+/// A configuration file's text and where it came from.
+pub struct Source<'a> {
+    pub text: &'a str,
+    /// For messages, and the directory relative paths start from.
+    pub path: &'a Path,
+}
+
+/// The theme settings of one file, the shared one or the daemon's.
+struct Look<'a> {
+    theme_file: Option<String>,
+    colors: BTreeMap<String, String>,
+    path: &'a Path,
+    /// The shared file: colors other programs use are welcome there.
+    shared: bool,
+}
+
+/// `$XDG_CONFIG_HOME/nih`, else `~/.config/nih`.
+fn nih_directory() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("nih")
+}
+
+/// `path: ` in front of a message, or nothing for a file with no path (in tests).
+fn place(path: &Path) -> String {
+    if path.as_os_str().is_empty() { String::new() } else { format!("{}: ", path.display()) }
+}
+
+/// A file's text, or `None` when it does not exist.
+fn read(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// The palette from each file's theme file and colors, in order.
+fn palette_from(dark: bool, looks: &[Look]) -> Result<Theme, String> {
+    let mut sheets = Vec::new();
+    for look in looks {
+        let sheet = match look.theme_file.as_deref().filter(|path| !path.is_empty()) {
+            Some(theme_file) => {
+                let css_path = resolve_path(theme_file, look.path.parent());
+                let css = std::fs::read_to_string(&css_path)
+                    .map_err(|error| format!("{}theme_file: {}: {error}", place(look.path), css_path.display()))?;
+                Some((css_path, css))
+            }
+            None => None,
+        };
+        sheets.push((sheet, look.colors.clone().into_iter().collect::<Vec<_>>()));
+    }
+    let mut layers = Vec::new();
+    for ((sheet, colors), look) in sheets.iter().zip(looks) {
+        // Mistakes in a theme file are reported by line, those in `[colors]` by name.
+        if let Some((css_path, css)) = sheet {
+            layers.push(Layer::Css { css, place: format!("{}theme_file: {}", place(look.path), css_path.display()) });
+        }
+        let colors_place = format!("{}colors.", place(look.path));
+        layers.push(Layer::Colors { colors, place: colors_place, shared: look.shared });
+    }
+    Theme::resolve_layers(dark, &layers)
+}
+
 impl Config {
-    /// Where the configuration is looked for unless a path is given.
+    /// The daemon's own file, unless a path is given: `$XDG_CONFIG_HOME/nih/notifyd/config.toml`.
     pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("nih-notifyd").join("config.toml")
+        nih_directory().join("notifyd").join("config.toml")
     }
 
+    /// The file shared by the nih programs: `$XDG_CONFIG_HOME/nih/config.toml`.
+    pub fn shared_path() -> PathBuf {
+        nih_directory().join("config.toml")
+    }
+
+    /// Read the shared file and the daemon's file at `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_toml_in(&text, path.parent())
-                .map_err(|error| format!("{}: {error}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(format!("{}: {error}", path.display())),
-        }
+        let shared_path = Self::shared_path();
+        let shared = read(&shared_path)?;
+        let own = read(path)?;
+        Self::from_sources(
+            shared.as_deref().map(|text| Source { text, path: &shared_path }),
+            own.as_deref().map(|text| Source { text, path }),
+        )
     }
 
     #[cfg(test)]
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        Self::from_toml_in(text, None)
+        Self::from_sources(None, Some(Source { text, path: Path::new("") }))
     }
 
-    /// Read a configuration whose relative paths start from `directory`.
-    pub fn from_toml_in(text: &str, directory: Option<&Path>) -> Result<Self, String> {
-        let file: File = toml::from_str(text).map_err(|error| error.to_string())?;
+    /// Read the shared file and the daemon's file; mistakes name the file they are in.
+    pub fn from_sources(shared: Option<Source>, own: Option<Source>) -> Result<Self, String> {
+        let parse_error = |path: &Path, error: toml::de::Error| format!("{}{error}", place(path));
+        let shared_file: SharedFile = match &shared {
+            Some(source) => toml::from_str(source.text).map_err(|error| parse_error(source.path, error))?,
+            None => SharedFile::default(),
+        };
+        let mut file: File = match &own {
+            Some(source) => toml::from_str(source.text).map_err(|error| parse_error(source.path, error))?,
+            None => File::default(),
+        };
+        let no_path = Path::new("");
+        let shared_path = shared.as_ref().map_or(no_path, |source| source.path);
+        let own_path = own.as_ref().map_or(no_path, |source| source.path);
+
+        let (theme_name, theme_path) = match (&file.theme, &shared_file.theme) {
+            (Some(theme), _) => (Some(theme.as_str()), own_path),
+            (None, Some(theme)) => (Some(theme.as_str()), shared_path),
+            (None, None) => (None, own_path),
+        };
+        let dark = match theme_name {
+            Some("dark") | None => true,
+            Some("light") => false,
+            Some(other) => {
+                return Err(format!("{}theme: unknown theme {other:?}, expected dark or light", place(theme_path)));
+            }
+        };
+        let looks = [
+            Look { theme_file: shared_file.theme_file, colors: shared_file.colors, path: shared_path, shared: true },
+            Look { theme_file: file.theme_file.take(), colors: std::mem::take(&mut file.colors), path: own_path, shared: false },
+        ];
+        let palette = palette_from(dark, &looks)?;
+        let font = file.font.take().or(shared_file.font).filter(|font| !font.is_empty());
+
+        let mut config = Self::settings(file).map_err(|error| format!("{}{error}", place(own_path)))?;
+        config.palette = palette;
+        config.font = font;
+        Ok(config)
+    }
+
+    /// Everything but the theme and font, which [`Self::from_sources`] takes from both files.
+    fn settings(file: File) -> Result<Self, String> {
         let defaults = Self::default();
         let regex = file.regex.unwrap_or(false);
 
@@ -119,32 +236,6 @@ impl Config {
             })?,
             None => defaults.margin,
         };
-        let theme = match file.theme.as_deref() {
-            Some("dark") | None => ThemeName::Dark,
-            Some("light") => ThemeName::Light,
-            Some(other) => return Err(format!("theme: unknown theme {other:?}, expected dark or light")),
-        };
-        let theme_css = match file.theme_file.as_deref().filter(|path| !path.is_empty()) {
-            Some(path) => {
-                let path = resolve_path(path, directory);
-                let css = std::fs::read_to_string(&path)
-                    .map_err(|error| format!("theme_file: {}: {error}", path.display()))?;
-                Some((path, css))
-            }
-            None => None,
-        };
-        let overrides: Vec<(String, String)> = file.colors.into_iter().collect();
-        let palette = Theme::resolve(
-            theme == ThemeName::Dark,
-            theme_css.as_ref().map(|(_, css)| css.as_str()),
-            &overrides,
-        )
-        // Mistakes in the theme file are reported by line, those in `[colors]` by name.
-        .map_err(|error| match &theme_css {
-            Some((path, _)) if error.starts_with("line ") => format!("theme_file: {}: {error}", path.display()),
-            _ => format!("colors.{error}"),
-        })?;
-
         let section = |entry: Option<Entry>, name: &str| -> Result<Modifiers, String> {
             let Some(entry) = entry else {
                 return Ok(Modifiers::default());
@@ -185,8 +276,8 @@ impl Config {
         Ok(Self {
             corner,
             margin,
-            palette,
-            font: file.font.filter(|font| !font.is_empty()),
+            palette: defaults.palette,
+            font: None,
             history_length: file.history_length.unwrap_or(defaults.history_length),
             sticky_history: file.sticky_history.unwrap_or(defaults.sticky_history),
             idle_threshold: match file.idle_threshold {
@@ -482,23 +573,55 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("nih-notifyd-test-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("mocha.css"), "--popover: 240 21.05% 14.90%; /* base */\n").unwrap();
+        let path = directory.join("config.toml");
+        let in_directory = |text: &str| Config::from_sources(None, Some(Source { text, path: &path }));
 
         // A relative path starts from the configuration's directory.
-        let themed = Config::from_toml_in("theme_file = \"mocha.css\"", Some(&directory)).unwrap();
+        let themed = in_directory("theme_file = \"mocha.css\"").unwrap();
         let expected = Theme::resolve(true, Some("--popover: #1e1e2e;"), &[]).unwrap();
         assert_eq!(themed.palette.popover, expected.popover);
 
         let text = "theme_file = \"mocha.css\"\n[colors]\npopover = \"oklch(0.205 0 0)\"";
-        let overridden = Config::from_toml_in(text, Some(&directory)).unwrap();
+        let overridden = in_directory(text).unwrap();
         assert_eq!(overridden.palette.popover, Theme::dark().popover);
 
         std::fs::write(directory.join("broken.css"), "\n--border: nope;").unwrap();
-        let message = Config::from_toml_in("theme_file = \"broken.css\"", Some(&directory)).unwrap_err();
-        assert!(message.starts_with("theme_file: ") && message.ends_with("broken.css: line 2: \"nope\" is not a CSS color"), "{message}");
-        let message = Config::from_toml_in("theme_file = \"missing.css\"", Some(&directory)).unwrap_err();
-        assert!(message.starts_with("theme_file: "), "{message}");
+        // Mistakes name the configuration file, then the theme file and line.
+        let message = in_directory("theme_file = \"broken.css\"").unwrap_err();
+        let expected = format!("{}: theme_file: {}: line 2: \"nope\" is not a CSS color", path.display(), directory.join("broken.css").display());
+        assert_eq!(message, expected);
+        let message = in_directory("theme_file = \"missing.css\"").unwrap_err();
+        assert!(message.starts_with(&format!("{}: theme_file: ", path.display())), "{message}");
         assert!(error("[colors]\nborder = \"nope\"").starts_with("colors.border: "));
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn the_shared_file_sets_the_look_and_the_daemons_file_overrides_it() {
+        let both = |shared: &str, own: &str| {
+            Config::from_sources(
+                Some(Source { text: shared, path: Path::new("nih/config.toml") }),
+                Some(Source { text: own, path: Path::new("nih/notifyd/config.toml") }),
+            )
+        };
+        let shared = "theme = \"light\"\nfont = \"Inter\"\n[colors]\nprimary = \"#f5c2e7\"\nradius = \"4px\"";
+        let config = both(shared, "corner = \"bottom-right\"").unwrap();
+        let expected = Theme::resolve(false, None, &[("primary".into(), "#f5c2e7".into()), ("radius".into(), "4px".into())]);
+        assert_eq!(config.palette, expected.unwrap());
+        assert_eq!(config.font.as_deref(), Some("Inter"));
+
+        let config = both(shared, "theme = \"dark\"\nfont = \"Geist\"\n[colors]\nradius = \"0\"").unwrap();
+        let expected = Theme::resolve(true, None, &[("primary".into(), "#f5c2e7".into()), ("radius".into(), "0".into())]);
+        assert_eq!(config.palette, expected.unwrap());
+        assert_eq!(config.font.as_deref(), Some("Geist"));
+
+        // Each mistake names its file; the shared file holds only the look.
+        assert!(both("corner = \"top-left\"", "").unwrap_err().starts_with("nih/config.toml: "));
+        assert!(both("theme = \"sepia\"", "").unwrap_err().starts_with("nih/config.toml: theme: "));
+        assert!(both("", "corner = \"middle\"").unwrap_err().starts_with("nih/notifyd/config.toml: corner: "));
+        // A color only the menu uses is fine in the shared file, not in the daemon's.
+        assert!(both("[colors]\nnot-used-here = \"#000\"", "").is_ok());
+        assert!(both("", "[colors]\nnot-used-here = \"#000\"").unwrap_err().contains("not a variable a toast uses"));
     }
 
     #[test]

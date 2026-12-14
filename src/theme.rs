@@ -81,12 +81,34 @@ pub struct Theme {
     pub radius_scale: f32,
 }
 
+/// One source of theme variables.
+pub enum Layer<'a> {
+    /// A theme file's CSS; mistakes read `{place}: line N: ...`.
+    Css { css: &'a str, place: String },
+    /// Single variables; mistakes read `{place}{variable}: ...`. `shared` colors come from
+    /// the file all nih programs read: a variable toasts do not use is skipped there, its
+    /// value still checked, instead of refused.
+    Colors { colors: &'a [(String, String)], place: String, shared: bool },
+}
+
 impl Theme {
-    /// The theme for dark or light mode: shadcn/ui's neutral theme, then the variables of a
-    /// theme file, then single variables from the configuration, each overriding the last.
+    /// [`Self::resolve_layers`] with a theme file, then single variables.
     pub fn resolve(dark: bool, file: Option<&str>, overrides: &[(String, String)]) -> Result<Self, String> {
+        let mut layers = Vec::new();
+        if let Some(css) = file {
+            layers.push(Layer::Css { css, place: String::new() });
+        }
+        layers.push(Layer::Colors { colors: overrides, place: String::new(), shared: false });
+        Self::resolve_layers(dark, &layers)
+    }
+
+    /// The theme for dark or light mode: shadcn/ui's neutral theme, then each layer in
+    /// order, each overriding the ones before. A mistake is reported with its layer's place.
+    pub fn resolve_layers(dark: bool, layers: &[Layer]) -> Result<Self, String> {
         let mut values: HashMap<&str, String> = HashMap::new();
-        let mut apply = |declarations: Vec<Declaration>, place: &dyn Fn(&Declaration) -> String| {
+        let apply = |values: &mut HashMap<&str, String>,
+                     declarations: Vec<Declaration>,
+                     place: &dyn Fn(&Declaration) -> String| {
             for declaration in declarations {
                 let applies = match declaration.block.as_str() {
                     "" | ":root" => true,
@@ -105,16 +127,34 @@ impl Theme {
             Ok::<_, String>(())
         };
 
-        apply(declarations(NEUTRAL), &|_| "built-in theme".to_string())?;
-        if let Some(file) = file {
-            apply(declarations(file), &|declaration| format!("line {}", declaration.line))?;
-        }
-        for (name, value) in overrides {
-            let Some(&known) = VARIABLES.iter().find(|known| *known == name) else {
-                return Err(format!("{name}: not a variable a toast uses; expected one of {}", VARIABLES.join(", ")));
-            };
-            check(known, value).map_err(|error| format!("{name}: {error}"))?;
-            values.insert(known, value.clone());
+        apply(&mut values, declarations(NEUTRAL), &|_| "built-in theme".to_string())?;
+        for layer in layers {
+            match layer {
+                Layer::Css { css, place } => apply(&mut values, declarations(css), &|declaration| {
+                    if place.is_empty() {
+                        format!("line {}", declaration.line)
+                    } else {
+                        format!("{place}: line {}", declaration.line)
+                    }
+                })?,
+                Layer::Colors { colors, place, shared } => {
+                    for (name, value) in colors.iter() {
+                        let found = VARIABLES.iter().find(|known| *known == name);
+                        if found.is_none() && *shared {
+                            check(name, value).map_err(|error| format!("{place}{name}: {error}"))?;
+                            continue;
+                        }
+                        let Some(&known) = found else {
+                            return Err(format!(
+                                "{place}{name}: not a variable a toast uses; expected one of {}",
+                                VARIABLES.join(", ")
+                            ));
+                        };
+                        check(known, value).map_err(|error| format!("{place}{name}: {error}"))?;
+                        values.insert(known, value.clone());
+                    }
+                }
+            }
         }
 
         // Every variable has a value: the built-in theme sets all of them.

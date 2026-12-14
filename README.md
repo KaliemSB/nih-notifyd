@@ -62,11 +62,13 @@ It implements the
 shadcn/ui is a set of components you restyle by changing CSS variables, and nih-notifyd
 works the same way. Out of the box it uses shadcn/ui's neutral theme, in dark or light.
 To change it, save any shadcn/ui theme as a file, the CSS you would paste into
-`globals.css`, and point the configuration at it:
+`globals.css`, and point the configuration at it. Put that in `~/.config/nih/config.toml`,
+the file every nih program reads, and the other nih programs get the same theme:
 
 ```toml
+# ~/.config/nih/config.toml
 theme = "dark"
-theme_file = "~/.config/nih-notifyd/theme.css"
+theme_file = "theme.css"   # next to this file: ~/.config/nih/theme.css
 ```
 
 ```css
@@ -83,7 +85,9 @@ theme_file = "~/.config/nih-notifyd/theme.css"
 .dark { --popover: oklch(0.2 0.02 290); --primary: oklch(0.75 0.15 290); }
 ```
 
-To change only a few colors, set them in `[colors]`, which goes on top of the theme file:
+To change only a few colors, set them in `[colors]`, which goes on top of the theme file.
+`theme`, `theme_file`, `[colors]` and `font` in nih-notifyd's own file override the shared
+ones, so the toasts can differ from the rest:
 
 ```toml
 [colors]
@@ -159,7 +163,7 @@ curl -fsSL https://raw.githubusercontent.com/KaliemSB/nih-notifyd/main/install.s
 
 This downloads the latest [release](https://github.com/KaliemSB/nih-notifyd/releases),
 checks its checksum and puts `nih-notifyd` and `nih-notifyctl` in `~/.local/bin`, with
-a commented `config.example.toml` in `~/.config/nih-notifyd`. It warns about a missing
+a commented `config.example.toml` in `~/.config/nih/notifyd`. It warns about a missing
 Vulkan loader, compositor or `PATH` entry, and about another notification daemon already
 running. Set `NIH_NOTIFYD_VERSION=v0.1.0` to pin a release or `NIH_NOTIFYD_INSTALL_DIR`
 to install elsewhere; pass `--uninstall` (`... | bash -s -- --uninstall`) to remove it.
@@ -215,7 +219,9 @@ notify-send -h string:x-nih-notifyd-type:success "Deploy finished"
 ## Configure
 
 Copy [`config.example.toml`](config.example.toml) to
-`~/.config/nih-notifyd/config.toml`. It documents every option. A short example:
+`~/.config/nih/notifyd/config.toml`. It documents every option. The look (`theme`,
+`theme_file`, `[colors]`, `font`) can go in `~/.config/nih/config.toml` instead, shared
+with the other nih programs. A short example:
 
 ```toml
 corner = "top-right"

@@ -14,7 +14,7 @@ set -euo pipefail
 repo="KaliemSB/nih-notifyd"
 asset="nih-notifyd-x86_64-linux.tar.gz"
 install_dir="${NIH_NOTIFYD_INSTALL_DIR:-$HOME/.local/bin}"
-config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nih-notifyd"
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nih/notifyd"
 min_glibc="2.44"
 
 if [ -t 1 ]; then
