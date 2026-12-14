@@ -4,6 +4,10 @@ A notification daemon for X11 that looks like a [shadcn/ui](https://ui.shadcn.co
 Written in Rust with [GPUI](https://github.com/zed-industries/gpui), the UI framework
 behind the Zed editor. Inspired by [dunst](https://github.com/dunst-project/dunst).
 
+<p align="center">
+  <img src="docs/demo.gif" width="520" alt="Toasts arriving and stacking, the stack expanding on hover, an Undo action, a volume bar updating in place, a toast swiped away, then the same toasts in the light theme and in a custom theme">
+</p>
+
 **Themable the way shadcn/ui is.** Toasts are drawn from shadcn/ui's own CSS variables,
 so any shadcn/ui theme file works as is: point the config at it and the toasts take its
 colors and corner radius. See [Themes](#themes).
