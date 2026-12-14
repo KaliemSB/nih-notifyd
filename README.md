@@ -2,7 +2,8 @@
 
 A notification daemon for X11 that looks like a [shadcn/ui](https://ui.shadcn.com) toast.
 Written in Rust with [GPUI](https://github.com/zed-industries/gpui), the UI framework
-behind the Zed editor. Inspired by [dunst](https://github.com/dunst-project/dunst). A
+behind the Zed editor, and drawn with [gpuicn](https://github.com/karyalabs/gpuicn)'s
+shadcn components for it. Inspired by [dunst](https://github.com/dunst-project/dunst). A
 sibling of [nih-menu](https://github.com/KaliemSB/nih-menu), a launcher in the shadcn/ui
 command menu look.
 
@@ -115,13 +116,16 @@ The variables a toast uses, and where:
 |---|---|
 | `--popover` | toast background |
 | `--popover-foreground` | title, status icons |
+| `--foreground` | action button text |
 | `--muted-foreground` | description, close button |
 | `--border` | toast border |
-| `--input`, `--background` | action button border and fill, as shadcn/ui's outline button |
-| `--accent` | button hover |
-| `--muted`, `--primary` | progress bar track and fill |
+| `--input` | action button border, and in dark mode its fill and hover, as shadcn/ui's outline button |
+| `--muted`, `--primary` | progress bar track and fill; `--muted` is also the close button's hover, and the action buttons' in light mode |
 | `--destructive` | error icon |
 | `--radius` | corner radius |
+
+`--background` and `--accent`, which earlier versions drew buttons with, are still
+accepted but no longer change the toast.
 
 Rules can still recolor single notifications on top of the theme (`background`,
 `foreground`, `frame_color`, `highlight`), with the same color formats.
@@ -136,7 +140,8 @@ Rules can still recolor single notifications on top of the theme (`background`,
 - **A font with real bold and italic faces.** GPUI treats a variable font as a single
   weight. [Geist](https://github.com/vercel/geist-font) (static files, not the variable
   one) is what shadcn/ui uses and what this was built with, and is picked first when
-  installed. GeistMono Nerd Font also works; Inter and others work too.
+  installed. GeistMono Nerd Font also works; Inter and others work too. When none is
+  installed, the Geist that gpuicn bundles is used, which has no italic.
 
 ### picom shadows
 
@@ -308,9 +313,11 @@ Compared to dunst, and in general:
   follow its lead. No dunst code is used.
 - [GPUI](https://github.com/zed-industries/gpui) by Zed Industries, which draws
   everything.
+- [gpuicn](https://github.com/karyalabs/gpuicn), whose shadcn components
+  (toast surface, buttons, progress bar, spinner, theme) the toasts are made of.
 - [shadcn/ui](https://ui.shadcn.com), whose toast component the look and the stacking
   behavior are ported from.
-- [Lucide](https://lucide.dev) for the icons (ISC license, see `assets/icons/LICENSE`).
+- [Lucide](https://lucide.dev) for the icons, through gpui-icons (ISC license).
 - [Geist](https://github.com/vercel/geist-font) by Vercel, the typeface it is meant to
   be seen in.
 

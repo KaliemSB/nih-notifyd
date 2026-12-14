@@ -34,13 +34,15 @@ theme = "dark"
 # Single variables, laid over the built-in theme and the theme file. The toast uses:
 #   popover              toast background
 #   popover-foreground   title, status icons
+#   foreground           action button text
 #   muted-foreground     description, close button
 #   border               toast border
-#   input, background    action button border and fill (dark: input; light: border, background)
-#   accent               button hover
-#   muted, primary       progress bar track and fill
+#   input                action button border (dark mode: also its fill and hover)
+#   muted, primary       progress bar track and fill; muted is also the close button's
+#                        hover (and the action buttons' in light mode)
 #   destructive          error icon
 #   radius               corner radius, as 0.625rem or 10px; 0 for square corners
+# background and accent are accepted for older configurations but change nothing.
 # [colors]
 # popover = "#1e1e2e"
 # primary = "oklch(0.72 0.19 300)"
@@ -49,7 +51,8 @@ theme = "dark"
 # Font family for all toast text. Unset: Geist if installed (or its Nerd Font build,
 # GeistMono Nerd Font Propo, then GeistMono Nerd Font), then the system UI font if it has
 # real bold and italic faces, otherwise the first installed of Inter, Noto Sans,
-# Cantarell, DejaVu Sans, Liberation Sans.
+# Cantarell, DejaVu Sans, Liberation Sans, and failing those the Geist bundled with the
+# daemon, which has no italic.
 # font = "Geist"
 
 # How many closed notifications `nih-notifyctl history` remembers. 0 keeps none.
