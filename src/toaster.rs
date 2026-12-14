@@ -1,18 +1,29 @@
 //! The toast window: a stack of shadcn-styled toasts with hover-to-expand,
 //! auto-dismiss, a close button and action buttons.
+//!
+//! The toasts are drawn with gpuicn: its toast surface, buttons, progress bar, spinner,
+//! Lucide icons and image frame. The stack around them (its layout, animation, swiping,
+//! countdowns and the window's input region) is the daemon's own: gpuicn's toaster lives
+//! inside an application window and knows none of that.
 
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
-use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Context, DispatchPhase, FontStyle, FontWeight,
-    HighlightStyle, Hsla, ImageSource, InteractiveText, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage,
-    SharedString, Size, StyledText, TextRun, Transformation, UnderlineStyle, Window, canvas, div,
-    font, hsla, img, percentage, point, prelude::*, px, relative, size, svg, Rgba,
+use gpui_icons::{LucideIcon, lucide};
+use gpui_kit::base::{Progress as BaseProgress, ProgressIndicator, ProgressTrack};
+use gpui_kit::{
+    AnyElement, Context, DispatchPhase, FontStyle, FontWeight, HighlightStyle, ImageSource,
+    InteractiveText, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Pixels, Point, RenderImage, Rgba, SharedString, Size, StyledText, TextRun,
+    UnderlineStyle, Window, canvas, div, font, prelude::*, px, relative, size,
 };
+use gpuicn::button::{Button, ButtonSize, ButtonVariant, style_button};
+use gpuicn::progress::Progress;
+use gpuicn::spinner::Spinner;
+use gpuicn::theme::UiTheme;
+use gpuicn::theme::primitives::{clipped_image, press, surface, text};
 
 use smallvec::{SmallVec, smallvec};
 
@@ -24,18 +35,18 @@ use crate::markup::{Link, Style, StyleRun};
 use crate::notification::{Image, Kind, Notification};
 use crate::rules::Colors;
 use crate::stack::{self, Geo, WIDTH};
-use crate::theme::Theme;
 
 const ANIMATION: Duration = Duration::from_millis(500);
-/// Corner radius of a toast, and of the image and buttons inside it, at shadcn/ui's default
-/// `--radius`. A theme's radius scales both.
-const RADIUS: f32 = 18.;
-const INNER_RADIUS: f32 = 8.;
+// Sizes the stack is laid out with before anything is drawn. They are gpuicn's, at its
+// default spacing and text scale, which the daemon keeps.
 const PADDING: f32 = 16.;
 const CONTENT_GAP: f32 = 12.;
+/// gpuicn's small text step (`text-sm`), used for the title and description.
 const LINE_HEIGHT: f32 = 20.;
 const TEXT_SIZE: f32 = 14.;
-const BUTTON_TEXT_SIZE: f32 = 13.;
+/// gpuicn's small button (`ButtonSize::Sm`, and `IconSm` for the close button).
+const BUTTON_SIZE: ButtonSize = ButtonSize::Sm;
+const BUTTON_TEXT_SIZE: f32 = 12.8;
 const BUTTON_HEIGHT: f32 = 28.;
 const BUTTON_PADDING_X: f32 = 10.;
 /// Widest the action buttons may be, gaps included, and still sit beside the text. Wider
@@ -119,27 +130,36 @@ impl From<Notification> for ToastSpec {
 impl ToastSpec {
     /// The theme as this toast is drawn with it: the configured one, with any colors a
     /// rule set laid over it.
-    fn theme(&self, theme: &Theme) -> Theme {
-        let color = |rgba: [u8; 4]| -> Hsla {
+    fn theme(&self, theme: &UiTheme) -> UiTheme {
+        let color = |rgba: [u8; 4]| -> Rgba {
             let [r, g, b, a] = rgba.map(|channel| f32::from(channel) / 255.);
-            Rgba { r, g, b, a }.into()
+            Rgba { r, g, b, a }
         };
-        let mut theme = *theme;
+        let mut theme = theme.clone();
+        let colors = &mut theme.colors;
         if let Some(background) = self.colors.background {
-            theme.popover = color(background);
+            colors.popover = color(background);
         }
         if let Some(foreground) = self.colors.foreground {
-            theme.popover_foreground = color(foreground);
+            colors.popover_foreground = color(foreground);
+            // Buttons write in `--foreground`.
+            colors.foreground = color(foreground);
             // Secondary text keeps its distance from the foreground it is derived from.
-            theme.muted_foreground = color(foreground).opacity(0.65);
+            colors.muted_foreground = color(foreground).opacity(0.65);
         }
         if let Some(frame) = self.colors.frame {
-            theme.border = color(frame);
+            colors.border = color(frame);
         }
         if let Some(highlight) = self.colors.highlight {
-            theme.primary = color(highlight);
+            colors.primary = color(highlight);
         }
         theme
+    }
+
+    /// Whether a rule recolored this toast, so its components cannot take their colors
+    /// from the app's theme.
+    fn recolored(&self) -> bool {
+        self.colors != Colors::default()
     }
 
     /// Width taken by the image or status icon before the text, including the gap after it.
@@ -271,9 +291,6 @@ pub struct Toaster {
     /// Newest first.
     toasts: Vec<Toast>,
     expanded: bool,
-    theme: Theme,
-    /// Font of all toast text. Measuring and drawing must agree on it.
-    font_family: SharedString,
     swipe: Option<Swipe>,
     /// Toast whose description has a link under the pointer.
     hovered_link: Option<u32>,
@@ -302,18 +319,12 @@ pub enum ToastCommand {
 }
 
 impl Toaster {
-    pub fn new(
-        theme: Theme,
-        font_family: SharedString,
-        corner: Corner,
-        idle_threshold: Option<Duration>,
-        events: Sender<Command>,
-    ) -> Self {
+    /// A toast window drawn with the app's gpuicn theme, whose body font is also the one
+    /// toasts are measured in.
+    pub fn new(corner: Corner, idle_threshold: Option<Duration>, events: Sender<Command>) -> Self {
         Self {
             toasts: Vec::new(),
             expanded: false,
-            theme,
-            font_family,
             swipe: None,
             hovered_link: None,
             corner,
@@ -368,22 +379,24 @@ impl Toaster {
     pub fn add(&mut self, notification: Notification, window: &mut Window, cx: &mut Context<Self>) {
         let id = notification.id;
         let spec = ToastSpec::from(notification);
+        let font_family = UiTheme::read(cx).fonts.body.clone();
         let action_widths: Vec<f32> = spec
             .actions
             .iter()
             .map(|action| {
                 let text = Measured {
                     text: &action.label,
-                    font_family: &self.font_family,
+                    font_family: &font_family,
                     font_size: BUTTON_TEXT_SIZE,
                     weight: FontWeight::MEDIUM,
                     styles: &[],
                 };
                 let (_, width) = text.measure(window, None, None);
+                // Padding and a one-pixel border on each side.
                 width.ceil() + 2. * BUTTON_PADDING_X + 2.
             })
             .collect();
-        let height = natural_height(&spec, &action_widths, &self.font_family, window);
+        let height = natural_height(&spec, &action_widths, &font_family, window);
 
         // A notification replaces the toast with its id, or else the one with its stack tag.
         let replaced = self
@@ -668,7 +681,8 @@ impl Toaster {
     }
 
     fn render_toast(&self, toast: &Toast, now: Instant, cx: &mut Context<Self>) -> AnyElement {
-        let theme = &toast.spec.theme(&self.theme);
+        let theme = &toast.spec.theme(UiTheme::read(cx));
+        let recolored = toast.spec.recolored();
         let mut geo = toast.current(now);
         if let Some(swipe) = self.swipe.as_ref().filter(|swipe| swipe.id == toast.id) {
             geo.x += swipe.dx;
@@ -678,15 +692,14 @@ impl Toaster {
         let id = toast.id;
         // Toasts tucked behind the front one must not swallow clicks.
         let interactive = !toast.closing && geo.content_opacity > 0.5;
-        let (button_hover, ghost_hover) = (theme.button_hover, theme.ghost_hover);
 
         let leading = match (&toast.spec.image, toast.spec.kind) {
             (Some(image), _) => Some(
-                img(image.clone())
+                clipped_image(image.clone(), theme.radius.md, ObjectFit::Cover, theme)
+                    // Application icons are mostly transparent: no placeholder fill behind them.
+                    .bg(gpui_kit::transparent_black())
                     .flex_none()
                     .size(px(IMAGE_SIZE))
-                    .rounded(px(INNER_RADIUS * theme.radius_scale))
-                    .object_fit(ObjectFit::Cover)
                     .into_any_element(),
             ),
             (None, Some(kind)) => Some(kind_icon(kind, id, theme)),
@@ -707,7 +720,7 @@ impl Toaster {
             )
             .children(toast.spec.description.clone().map(|description| {
                 let paragraph =
-                    div().text_color(theme.muted_foreground).line_clamp(DESCRIPTION_MAX_LINES).text_ellipsis();
+                    text::muted(div(), theme).line_clamp(DESCRIPTION_MAX_LINES).text_ellipsis();
                 let highlights = description_highlights(&toast.spec, theme);
                 if highlights.is_empty() {
                     return paragraph.child(description);
@@ -743,50 +756,23 @@ impl Toaster {
                     )
             }))
             .children(toast.spec.progress.map(|percent| {
-                // shadcn Progress: a muted track with a primary indicator.
-                div()
-                    .mt(px(PROGRESS_MARGIN))
-                    .h(px(PROGRESS_HEIGHT))
-                    .w_full()
-                    .rounded_full()
-                    .bg(theme.muted)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(percent as f32 / 100.))
-                            .rounded_full()
-                            .bg(theme.primary),
-                    )
+                div().mt(px(PROGRESS_MARGIN)).child(progress_bar(id, percent, recolored.then_some(theme)))
             }));
 
         let inline = actions_inline(&toast.action_widths);
         let column_width = text_width(&toast.spec, &toast.action_widths);
         let actions = toast.spec.actions.iter().zip(&toast.action_widths).map(|(action, &width)| {
             let key = action.key.clone();
-            div()
-                .id(SharedString::from(format!("action-{id}-{key}")))
-                .flex_none()
+            let button = Button::new(SharedString::from(format!("action-{id}-{key}")))
+                .variant(ButtonVariant::Outline)
+                .size(BUTTON_SIZE)
+                .label(action.label.clone())
                 .w(px(width.min(column_width)))
-                .overflow_hidden()
-                .h(px(BUTTON_HEIGHT))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(INNER_RADIUS * theme.radius_scale))
-                .border_1()
-                .border_color(theme.button_border)
-                .bg(theme.button_bg)
-                .text_size(px(BUTTON_TEXT_SIZE))
-                .font_weight(FontWeight::MEDIUM)
-                .child(action.label.clone())
-                .when(interactive, |button| {
-                    button
-                        .cursor_pointer()
-                        .hover(|style| style.bg(button_hover))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| this.invoke(id, &key, cx)))
-                })
+                .overflow_hidden();
+            recolor(button, ButtonVariant::Outline, BUTTON_SIZE, recolored.then_some(theme)).when(
+                interactive,
+                |button| button.on_click(cx.listener(move |this, _, _, cx| this.invoke(id, &key, cx))),
+            )
         });
         let (inline_actions, text) = if inline {
             (Some(actions), text)
@@ -804,48 +790,45 @@ impl Toaster {
             (None, text.child(row))
         };
 
-        let close = div()
-            .id(("close", id as u64))
+        let close = Button::new(("close", id as u64))
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::IconSm)
+            .aria_label("Close")
             .flex_none()
-            .size(px(BUTTON_HEIGHT))
             // Centred on the title line when it sits beside the title.
             .when(!inline, |close| close.mt(px((LINE_HEIGHT - BUTTON_HEIGHT) / 2.)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(INNER_RADIUS * theme.radius_scale))
-            .child(svg().path("icons/x.svg").size_4().text_color(theme.muted_foreground))
+            .child(lucide(LucideIcon::X).size(px(ICON_SIZE)).text_color(theme.colors.muted_foreground));
+        let close = recolor(close, ButtonVariant::Ghost, ButtonSize::IconSm, recolored.then_some(theme))
             .when(interactive, |button| {
-                button
-                    .cursor_pointer()
-                    .hover(|style| style.bg(ghost_hover))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dismiss(id, Exit::Edge, (0., 0.), Some(CloseReason::Dismissed), cx);
-                    }))
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.dismiss(id, Exit::Edge, (0., 0.), Some(CloseReason::Dismissed), cx);
+                }))
             });
 
-        div()
+        // shadcn's toast surface: popover colors, border, shadow and `rounded-2xl`, which
+        // shrinks with the toast while it is tucked behind the front one.
+        surface::toast(div(), theme)
             .absolute()
             // The layout is relative to the stack's corner: mirror it for the other corners.
             .map(|toast| if self.corner.is_left() { toast.right(px(geo.x)) } else { toast.left(px(geo.x)) })
             .map(|toast| if self.corner.is_bottom() { toast.bottom(px(geo.y)) } else { toast.top(px(geo.y)) })
             .w(px(geo.w))
             .h(px(geo.h))
-            .rounded(px(RADIUS * theme.radius_scale * scale))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
+            .rounded(theme.radius.two_xl * scale)
             .overflow_hidden()
             .opacity(geo.opacity)
-            .shadow(shadow_lg())
             .when(interactive, |toast| {
-                toast.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        this.start_swipe(id, event.position, cx);
-                    }),
-                )
+                toast
+                    // A press is the toast's unless one of its buttons claimed it.
+                    .capture_any_mouse_down(|_, _, cx| press::reset(cx))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if !press::claimed(cx) {
+                                this.start_swipe(id, event.position, cx);
+                            }
+                        }),
+                    )
             })
             .child(
                 // Laid out at the natural size so text never reflows while the box animates.
@@ -861,9 +844,6 @@ impl Toaster {
                     .gap(px(CONTENT_GAP))
                     .p(px(PADDING - 1.))
                     .opacity(geo.content_opacity)
-                    .text_size(px(TEXT_SIZE))
-                    .line_height(px(LINE_HEIGHT))
-                    .text_color(theme.popover_foreground)
                     .children(leading)
                     .child(text)
                     .children(inline_actions.into_iter().flatten())
@@ -936,7 +916,8 @@ impl Render for Toaster {
         .absolute()
         .size_0();
 
-        div().size_full().font_family(self.font_family.clone()).child(pointer_watcher).child(
+        let font_family = UiTheme::read(cx).fonts.body.clone();
+        div().size_full().font_family(font_family).child(pointer_watcher).child(
             div()
                 .id("stack")
                 .absolute()
@@ -964,25 +945,47 @@ impl Render for Toaster {
     }
 }
 
-/// Tailwind's `shadow-lg`.
-fn shadow_lg() -> Vec<BoxShadow> {
-    let color = hsla(0., 0., 0., 0.1);
-    vec![
-        BoxShadow {
-            color,
-            offset: point(px(0.), px(10.)),
-            blur_radius: px(15.),
-            spread_radius: px(-3.),
-            inset: false,
-        },
-        BoxShadow {
-            color,
-            offset: point(px(0.), px(4.)),
-            blur_radius: px(6.),
-            spread_radius: px(-4.),
-            inset: false,
-        },
-    ]
+/// A button drawn in a recolored toast's theme rather than the app's, with gpuicn's own
+/// styling for its variant and size.
+fn recolor(button: Button, variant: ButtonVariant, size: ButtonSize, theme: Option<&UiTheme>) -> Button {
+    match theme {
+        Some(theme) => {
+            let theme = theme.clone();
+            button.style_with(move |base| style_button(base, false, variant, size, &theme))
+        }
+        None => button,
+    }
+}
+
+/// gpuicn's progress bar, or in a recolored toast the same bar in the toast's colors.
+fn progress_bar(id: u32, percent: u8, recolored: Option<&UiTheme>) -> AnyElement {
+    let id = ("progress", id as u64);
+    let Some(theme) = recolored else {
+        return Progress::new(id).value(f64::from(percent)).into_any_element();
+    };
+    // gpuicn's Progress reads the app's theme; this is its track and indicator, built
+    // from the same GPUI Kit parts.
+    BaseProgress::new(id)
+        .value(f32::from(percent))
+        .w_full()
+        .child(
+            ProgressTrack::new()
+                .relative()
+                .flex()
+                .w_full()
+                .h(theme.space(1.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(theme.colors.muted)
+                .child(
+                    ProgressIndicator::new()
+                        .w(relative(f32::from(percent.min(100)) / 100.))
+                        .h_full()
+                        .rounded_full()
+                        .bg(theme.colors.primary),
+                ),
+        )
+        .into_any_element()
 }
 
 fn natural_height(
@@ -1058,25 +1061,22 @@ fn action_rows(action_widths: &[f32], width: f32) -> usize {
 }
 
 /// Status icon of the shadcn toast `type` option.
-fn kind_icon(kind: Kind, id: u32, theme: &Theme) -> AnyElement {
-    let (path, color) = match kind {
-        Kind::Success => ("icons/circle-check.svg", theme.popover_foreground),
-        Kind::Info => ("icons/info.svg", theme.popover_foreground),
-        Kind::Warning => ("icons/triangle-alert.svg", theme.popover_foreground),
-        Kind::Error => ("icons/octagon-x.svg", theme.destructive),
-        Kind::Loading => ("icons/loader-circle.svg", theme.popover_foreground),
+fn kind_icon(kind: Kind, id: u32, theme: &UiTheme) -> AnyElement {
+    let foreground = theme.colors.popover_foreground;
+    let (icon, color) = match kind {
+        Kind::Success => (LucideIcon::CircleCheck, foreground),
+        Kind::Info => (LucideIcon::Info, foreground),
+        Kind::Warning => (LucideIcon::TriangleAlert, foreground),
+        Kind::Error => (LucideIcon::OctagonX, theme.colors.destructive),
+        Kind::Loading => {
+            return Spinner::new(("spin", id as u64))
+                .color(foreground)
+                .flex_none()
+                .size(px(ICON_SIZE))
+                .into_any_element();
+        }
     };
-    let icon = svg().path(path).flex_none().size(px(ICON_SIZE)).text_color(color);
-    if kind == Kind::Loading {
-        icon.with_animation(
-            ("spin", id as u64),
-            Animation::new(Duration::from_secs(1)).repeat(),
-            |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),
-        )
-        .into_any_element()
-    } else {
-        icon.into_any_element()
-    }
+    lucide(icon).flex_none().size(px(ICON_SIZE)).text_color(color).into_any_element()
 }
 
 /// Split `0..length` at every start and end of `ranges`, so that each piece lies entirely
@@ -1095,7 +1095,7 @@ fn style_at(styles: &[StyleRun], position: usize) -> Style {
 }
 
 /// How the description's bold, italic, underlined and linked ranges are drawn.
-fn description_highlights(spec: &ToastSpec, theme: &Theme) -> Vec<(Range<usize>, HighlightStyle)> {
+fn description_highlights(spec: &ToastSpec, theme: &UiTheme) -> Vec<(Range<usize>, HighlightStyle)> {
     let length = spec.description.as_ref().map_or(0, |description| description.len());
     let ranges = spec.styles.iter().map(|run| &run.range).chain(spec.links.iter().map(|link| &link.range));
     pieces(length, ranges)
@@ -1107,7 +1107,8 @@ fn description_highlights(spec: &ToastSpec, theme: &Theme) -> Vec<(Range<usize>,
                 return None;
             }
             // shadcn links: foreground color, underlined.
-            let color = if linked { theme.popover_foreground } else { theme.muted_foreground };
+            let colors = &theme.colors;
+            let color = if linked { colors.popover_foreground } else { colors.muted_foreground }.into();
             let highlight = HighlightStyle {
                 color: linked.then_some(color),
                 font_weight: style.bold.then_some(FontWeight::BOLD),
@@ -1149,7 +1150,7 @@ impl Measured<'_> {
                 TextRun {
                     len: piece.len(),
                     font,
-                    color: Hsla::default(),
+                    color: Default::default(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,

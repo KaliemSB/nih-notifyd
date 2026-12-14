@@ -18,7 +18,8 @@ use serde::Deserialize;
 use crate::corner::Corner;
 use crate::notification::{Fullscreen, Incoming, Kind, Urgency};
 use crate::rules::{Colors, Filters, Modifiers, Pattern, Rule, parse_color};
-use crate::theme::{Layer, Theme};
+use crate::theme::{self, Layer};
+use gpuicn::theme::UiTheme;
 use crate::struts::Insets;
 
 #[derive(Clone, Debug)]
@@ -28,7 +29,7 @@ pub struct Config {
     pub margin: Insets,
     /// Colors and radius: the built-in dark or light theme, with the theme file and
     /// `[colors]` laid over it.
-    pub palette: Theme,
+    pub palette: UiTheme,
     /// Font family for toast text; chosen automatically when unset.
     pub font: Option<String>,
     /// How many closed notifications are remembered.
@@ -51,7 +52,7 @@ impl Default for Config {
         Self {
             corner: Corner::default(),
             margin: Insets::uniform(16.),
-            palette: Theme::dark(),
+            palette: theme::dark(),
             font: None,
             history_length: 20,
             sticky_history: true,
@@ -126,7 +127,7 @@ fn read(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// The palette from each file's theme file and colors, in order.
-fn palette_from(dark: bool, looks: &[Look]) -> Result<Theme, String> {
+fn palette_from(dark: bool, looks: &[Look]) -> Result<UiTheme, String> {
     let mut sheets = Vec::new();
     for look in looks {
         let sheet = match look.theme_file.as_deref().filter(|path| !path.is_empty()) {
@@ -149,7 +150,7 @@ fn palette_from(dark: bool, looks: &[Look]) -> Result<Theme, String> {
         let colors_place = format!("{}colors.", place(look.path));
         layers.push(Layer::Colors { colors, place: colors_place, shared: look.shared });
     }
-    Theme::resolve_layers(dark, &layers)
+    theme::resolve_layers(dark, &layers)
 }
 
 impl Config {
@@ -539,7 +540,7 @@ mod tests {
         let config = config("");
         assert_eq!(config.corner, Corner::BottomRight);
         assert_eq!(config.margin, Insets::uniform(16.));
-        assert_eq!(config.palette, Theme::dark());
+        assert_eq!(config.palette, theme::dark());
         assert_eq!(config.history_length, 20);
         assert!(config.sticky_history);
         assert_eq!((config.title_format.as_str(), config.body_format.as_str()), ("%s", "%b"));
@@ -561,7 +562,7 @@ mod tests {
         );
         assert_eq!(config.corner, Corner::TopLeft);
         assert_eq!(config.margin, Insets { top: 8., right: 24., bottom: 8., left: 24. });
-        assert_eq!(config.palette, Theme::resolve(false, None, &[]).unwrap());
+        assert_eq!(config.palette, theme::resolve(false, None, &[]).unwrap());
         assert_eq!(config.font.as_deref(), Some("Inter"));
         assert_eq!(config.history_length, 5);
         assert!(!config.sticky_history);
@@ -578,12 +579,14 @@ mod tests {
 
         // A relative path starts from the configuration's directory.
         let themed = in_directory("theme_file = \"mocha.css\"").unwrap();
-        let expected = Theme::resolve(true, Some("--popover: #1e1e2e;"), &[]).unwrap();
-        assert_eq!(themed.palette.popover, expected.popover);
+        let expected = theme::resolve(true, Some("--popover: #1e1e2e;"), &[]).unwrap();
+        assert_eq!(themed.palette.colors.popover, expected.colors.popover);
 
         let text = "theme_file = \"mocha.css\"\n[colors]\npopover = \"oklch(0.205 0 0)\"";
         let overridden = in_directory(text).unwrap();
-        assert_eq!(overridden.palette.popover, Theme::dark().popover);
+        // The same color to the byte; gpuicn computes its own from oklch at full precision.
+        let bytes = |color: gpui_kit::Rgba| [color.r, color.g, color.b, color.a].map(|channel| (channel * 255.).round() as u8);
+        assert_eq!(bytes(overridden.palette.colors.popover), bytes(theme::dark().colors.popover));
 
         std::fs::write(directory.join("broken.css"), "\n--border: nope;").unwrap();
         // Mistakes name the configuration file, then the theme file and line.
@@ -606,12 +609,12 @@ mod tests {
         };
         let shared = "theme = \"light\"\nfont = \"Inter\"\n[colors]\nprimary = \"#f5c2e7\"\nradius = \"4px\"";
         let config = both(shared, "corner = \"bottom-right\"").unwrap();
-        let expected = Theme::resolve(false, None, &[("primary".into(), "#f5c2e7".into()), ("radius".into(), "4px".into())]);
+        let expected = theme::resolve(false, None, &[("primary".into(), "#f5c2e7".into()), ("radius".into(), "4px".into())]);
         assert_eq!(config.palette, expected.unwrap());
         assert_eq!(config.font.as_deref(), Some("Inter"));
 
         let config = both(shared, "theme = \"dark\"\nfont = \"Geist\"\n[colors]\nradius = \"0\"").unwrap();
-        let expected = Theme::resolve(true, None, &[("primary".into(), "#f5c2e7".into()), ("radius".into(), "0".into())]);
+        let expected = theme::resolve(true, None, &[("primary".into(), "#f5c2e7".into()), ("radius".into(), "0".into())]);
         assert_eq!(config.palette, expected.unwrap());
         assert_eq!(config.font.as_deref(), Some("Geist"));
 

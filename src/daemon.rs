@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use async_channel::{Receiver, Sender};
-use gpui::{AsyncApp, WindowHandle};
+use gpui_kit::{AsyncApp, WindowHandle};
 
 use crate::config::Config;
 use crate::notification::{Fullscreen, Incoming, Notification};

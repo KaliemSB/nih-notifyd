@@ -17,15 +17,16 @@ mod theme;
 mod toaster;
 mod window;
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_signal::{Signal as UnixSignal, Signals};
 use futures_lite::StreamExt;
-use gpui::{App, AssetSource, QuitMode, SharedString};
-use gpui_platform::application;
+use gpui_icons::LucideAssetSource;
+use gpui_kit::platform::application;
+use gpui_kit::{App, QuitMode};
+use gpuicn::app::AppConfig;
 use x11rb::protocol::xproto::ConnectionExt;
 use zbus::zvariant::{OwnedValue, Value};
 
@@ -51,29 +52,6 @@ Signals:
   SIGHUP   reload the configuration
 
 Control a running daemon with nih-notifyctl.";
-
-struct Assets;
-
-impl AssetSource for Assets {
-    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        macro_rules! icons {
-            ($($name:literal),*) => {
-                match path {
-                    $(concat!("icons/", $name, ".svg") => {
-                        Some(&include_bytes!(concat!("../assets/icons/", $name, ".svg"))[..])
-                    })*
-                    _ => None,
-                }
-            };
-        }
-        let bytes = icons!("x", "circle-check", "info", "triangle-alert", "octagon-x", "loader-circle");
-        Ok(bytes.map(Cow::Borrowed))
-    }
-
-    fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(Vec::new())
-    }
-}
 
 /// Whether a compositing manager (picom, ...) runs on the default X screen.
 /// nih-notifyd needs one: rounded corners, the stack and the shadow rely on transparency.
@@ -184,7 +162,11 @@ fn main() {
     let demo = arguments.demo;
 
     // Without windows most of the time, the app must not quit when the last one closes.
-    application().with_assets(Assets).with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
+    // The Lucide icons the components draw with.
+    application().with_assets(LucideAssetSource).with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
+        // gpuicn's components, its bundled Geist fonts and a theme. Each toast window
+        // installs the configured theme when it opens.
+        AppConfig::new("nih-notifyd").install(cx);
         if demo {
             let commands = commands.clone();
             cx.spawn(async move |cx| {

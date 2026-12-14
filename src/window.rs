@@ -1,10 +1,11 @@
 //! Opening the toast window: where on screen, and with which font and theme.
 
 use async_channel::Sender;
-use gpui::{
+use gpui_kit::{
     App, AsyncApp, Bounds, Font, FontStyle, FontWeight, SharedString, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, font, point, prelude::*, px,
 };
+use gpuicn::theme::UiTheme;
 use x11rb::connection::Connection;
 
 use crate::config::Config;
@@ -24,10 +25,16 @@ pub async fn open(
     commands: Sender<Command>,
 ) -> Option<WindowHandle<Toaster>> {
     let corner = config.corner;
-    let theme = config.palette;
     let idle_threshold = config.idle_threshold;
-    let (options, font_family) = cx.update(|cx| {
-        (options(cx, corner, config.margin), choose_font(cx, config.font.as_deref()))
+    let options = cx.update(|cx| {
+        // The components read the theme from the app; the font is chosen from what is
+        // installed, so it can only be picked here.
+        let mut theme = config.palette.clone();
+        theme.fonts.body = choose_font(cx, config.font.as_deref());
+        if *UiTheme::read(cx) != theme {
+            UiTheme::set(cx, theme);
+        }
+        options(cx, corner, config.margin)
     });
     let Some(options) = options else {
         eprintln!("nih-notifyd: no display to show notifications on");
@@ -36,7 +43,7 @@ pub async fn open(
     let opened = cx
         .open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut toaster = Toaster::new(theme, font_family, corner, idle_threshold, commands);
+                let mut toaster = Toaster::new(corner, idle_threshold, commands);
                 toaster.add(notification, window, cx);
                 toaster
             })
@@ -99,9 +106,12 @@ fn options(cx: &App, corner: Corner, margin: Insets) -> Option<WindowOptions> {
 ///
 /// GPUI sees a variable font as a single face per file, so a family shipped that way
 /// (Adwaita Sans, for one) draws bold text at regular weight. In that case fall back to the
-/// first installed family that has separate bold and italic faces.
+/// first installed family that has separate bold and italic faces, and failing that to the
+/// Geist gpuicn bundles, which has no italic.
 fn choose_font(cx: &App, configured: Option<&str>) -> SharedString {
     const SYSTEM: &str = ".SystemUIFont";
+    /// Loaded from gpuicn at startup, so always there.
+    const BUNDLED: &str = "Geist";
     /// Nerd Fonts only patches Geist Mono; its Propo build has proportional spacing.
     const PREFERRED: [&str; 3] = ["Geist", "GeistMono Nerd Font Propo", "GeistMono Nerd Font"];
     const FALLBACKS: [&str; 5] = ["Inter", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"];
@@ -129,5 +139,5 @@ fn choose_font(cx: &App, configured: Option<&str>) -> SharedString {
     if has_styles(SYSTEM) {
         return SYSTEM.into();
     }
-    FALLBACKS.into_iter().find(usable).unwrap_or(SYSTEM).into()
+    FALLBACKS.into_iter().find(usable).unwrap_or(BUNDLED).into()
 }

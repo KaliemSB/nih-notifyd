@@ -4,7 +4,7 @@
 //! expand and for toasts to animate. Without this, its transparent parts would
 //! swallow clicks meant for whatever is underneath.
 
-use gpui::Window;
+use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, ConnectionExt};

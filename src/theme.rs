@@ -1,50 +1,23 @@
-//! Toast colors and corner radius, read from shadcn/ui's CSS variables.
+//! The toasts' gpuicn theme, read from shadcn/ui's CSS variables.
 //!
 //! A theme is the CSS shadcn/ui themes are written in: `--popover: ...;` declarations, bare
-//! or inside `:root { }` and `.dark { }`. The built-in dark and light themes are shadcn/ui's
-//! own neutral theme, read the same way, so any shadcn/ui theme file can replace them.
+//! or inside `:root { }` and `.dark { }`. The built-in dark and light themes are gpuicn's
+//! shadcn/ui neutral theme; a theme file and `[colors]` are laid over it, each mistake
+//! reported with where it is, and the result handed to gpuicn as one stylesheet.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use cssparser::{Delimiter, ParseError, Parser, Token};
-use gpui::{Hsla, Rgba as GpuiRgba};
+use gpuicn::theme::{ThemeMode, UiTheme};
 
-use crate::rules::{Rgba, parse_color};
-
-/// shadcn/ui's neutral theme (Tailwind 4), trimmed to the variables a toast uses.
-const NEUTRAL: &str = "
-:root {
-  --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-}
-.dark {
-  --background: oklch(0.145 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-}
-";
+use crate::rules::parse_color;
 
 /// The variables a toast uses, without their leading `--`. Others in a theme file
 /// (`--chart-1`, `--sidebar`, ...) are ignored.
-pub const VARIABLES: [&str; 11] = [
+pub const VARIABLES: [&str; 12] = [
     "radius",
     "background",
+    "foreground",
     "popover",
     "popover-foreground",
     "primary",
@@ -56,31 +29,6 @@ pub const VARIABLES: [&str; 11] = [
     "input",
 ];
 
-/// shadcn/ui's default `--radius`, in pixels. The toast's own radii are designed for it
-/// and scale with a theme's.
-const DEFAULT_RADIUS: f32 = 10.;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Theme {
-    pub popover: Hsla,
-    pub popover_foreground: Hsla,
-    pub muted_foreground: Hsla,
-    pub destructive: Hsla,
-    /// Progress bar track.
-    pub muted: Hsla,
-    /// Progress bar indicator.
-    pub primary: Hsla,
-    pub border: Hsla,
-    /// Outline button.
-    pub button_border: Hsla,
-    pub button_bg: Hsla,
-    pub button_hover: Hsla,
-    /// Ghost button hover.
-    pub ghost_hover: Hsla,
-    /// The theme's `--radius` relative to shadcn/ui's default.
-    pub radius_scale: f32,
-}
-
 /// One source of theme variables.
 pub enum Layer<'a> {
     /// A theme file's CSS; mistakes read `{place}: line N: ...`.
@@ -91,101 +39,90 @@ pub enum Layer<'a> {
     Colors { colors: &'a [(String, String)], place: String, shared: bool },
 }
 
-impl Theme {
-    /// [`Self::resolve_layers`] with a theme file, then single variables.
-    pub fn resolve(dark: bool, file: Option<&str>, overrides: &[(String, String)]) -> Result<Self, String> {
-        let mut layers = Vec::new();
-        if let Some(css) = file {
-            layers.push(Layer::Css { css, place: String::new() });
-        }
-        layers.push(Layer::Colors { colors: overrides, place: String::new(), shared: false });
-        Self::resolve_layers(dark, &layers)
+/// [`resolve_layers`] with a theme file, then single variables.
+pub fn resolve(dark: bool, file: Option<&str>, overrides: &[(String, String)]) -> Result<UiTheme, String> {
+    let mut layers = Vec::new();
+    if let Some(css) = file {
+        layers.push(Layer::Css { css, place: String::new() });
     }
+    layers.push(Layer::Colors { colors: overrides, place: String::new(), shared: false });
+    resolve_layers(dark, &layers)
+}
 
-    /// The theme for dark or light mode: shadcn/ui's neutral theme, then each layer in
-    /// order, each overriding the ones before. A mistake is reported with its layer's place.
-    pub fn resolve_layers(dark: bool, layers: &[Layer]) -> Result<Self, String> {
-        let mut values: HashMap<&str, String> = HashMap::new();
-        let apply = |values: &mut HashMap<&str, String>,
-                     declarations: Vec<Declaration>,
-                     place: &dyn Fn(&Declaration) -> String| {
-            for declaration in declarations {
-                let applies = match declaration.block.as_str() {
-                    "" | ":root" => true,
-                    ".dark" => dark,
-                    _ => false,
-                };
-                let Some(&name) = VARIABLES.iter().find(|name| **name == declaration.name) else {
-                    continue;
-                };
-                if !applies {
-                    continue;
-                }
-                check(name, &declaration.value).map_err(|error| format!("{}: {error}", place(&declaration)))?;
-                values.insert(name, declaration.value);
-            }
-            Ok::<_, String>(())
-        };
-
-        apply(&mut values, declarations(NEUTRAL), &|_| "built-in theme".to_string())?;
-        for layer in layers {
-            match layer {
-                Layer::Css { css, place } => apply(&mut values, declarations(css), &|declaration| {
-                    if place.is_empty() {
-                        format!("line {}", declaration.line)
-                    } else {
-                        format!("{place}: line {}", declaration.line)
+/// The theme for dark or light mode: shadcn/ui's neutral theme, then each layer in order,
+/// each overriding the ones before. A mistake is reported with its layer's place.
+pub fn resolve_layers(dark: bool, layers: &[Layer]) -> Result<UiTheme, String> {
+    let mut values: BTreeMap<&str, String> = BTreeMap::new();
+    for layer in layers {
+        match layer {
+            Layer::Css { css, place } => {
+                for declaration in declarations(css) {
+                    let applies = match declaration.block.as_str() {
+                        "" | ":root" => true,
+                        ".dark" => dark,
+                        _ => false,
+                    };
+                    let Some(&name) = VARIABLES.iter().find(|name| **name == declaration.name) else {
+                        continue;
+                    };
+                    if !applies {
+                        continue;
                     }
-                })?,
-                Layer::Colors { colors, place, shared } => {
-                    for (name, value) in colors.iter() {
-                        let found = VARIABLES.iter().find(|known| *known == name);
-                        if found.is_none() && *shared {
-                            check(name, value).map_err(|error| format!("{place}{name}: {error}"))?;
-                            continue;
+                    check(name, &declaration.value).map_err(|error| {
+                        if place.is_empty() {
+                            format!("line {}: {error}", declaration.line)
+                        } else {
+                            format!("{place}: line {}: {error}", declaration.line)
                         }
-                        let Some(&known) = found else {
-                            return Err(format!(
-                                "{place}{name}: not a variable a toast uses; expected one of {}",
-                                VARIABLES.join(", ")
-                            ));
-                        };
-                        check(known, value).map_err(|error| format!("{place}{name}: {error}"))?;
-                        values.insert(known, value.clone());
+                    })?;
+                    values.insert(name, declaration.value);
+                }
+            }
+            Layer::Colors { colors, place, shared } => {
+                for (name, value) in colors.iter() {
+                    let found = VARIABLES.iter().find(|known| *known == name);
+                    if found.is_none() && *shared {
+                        check(name, value).map_err(|error| format!("{place}{name}: {error}"))?;
+                        continue;
                     }
+                    let Some(&known) = found else {
+                        return Err(format!(
+                            "{place}{name}: not a variable a toast uses; expected one of {}",
+                            VARIABLES.join(", ")
+                        ));
+                    };
+                    check(known, value).map_err(|error| format!("{place}{name}: {error}"))?;
+                    values.insert(known, value.clone());
                 }
             }
         }
+    }
 
-        // Every variable has a value: the built-in theme sets all of them.
-        let color = |name: &str| to_hsla(parse_color(&values[name]).expect("checked"));
-        let radius = parse_length(&values["radius"]).expect("checked");
-        let (input, accent) = (color("input"), color("accent"));
-        // shadcn/ui's outline and ghost buttons, which style dark mode differently.
-        let (button_border, button_bg, button_hover, ghost_hover) = if dark {
-            (input, fade(input, 0.3), fade(input, 0.5), fade(accent, 0.5))
+    // Every value is checked, so gpuicn reads them all. They go to it as hex and pixels,
+    // so a color only our parser knows (a name, `color-mix()`, ...) still applies.
+    let mut root = String::new();
+    for (name, value) in &values {
+        let value = if *name == "radius" {
+            format!("{}px", parse_length(value).expect("checked"))
         } else {
-            (color("border"), color("background"), accent, accent)
+            let [r, g, b, a] = parse_color(value).expect("checked");
+            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
         };
-        Ok(Self {
-            popover: color("popover"),
-            popover_foreground: color("popover-foreground"),
-            muted_foreground: color("muted-foreground"),
-            destructive: color("destructive"),
-            muted: color("muted"),
-            primary: color("primary"),
-            border: color("border"),
-            button_border,
-            button_bg,
-            button_hover,
-            ghost_hover,
-            radius_scale: radius / DEFAULT_RADIUS,
-        })
+        root.push_str(&format!("--{name}: {value};\n"));
     }
+    // gpuicn reads `:root` in light mode and `:root` then `.dark` in dark mode; the layers
+    // above have already picked the declarations for the mode.
+    let (css, mode) = if dark {
+        (format!(":root {{\n{root}}}\n.dark {{}}\n"), ThemeMode::Dark)
+    } else {
+        (format!(":root {{\n{root}}}\n"), ThemeMode::Light)
+    };
+    UiTheme::from_shadcn_css(&css, mode).map_err(|error| error.to_string())
+}
 
-    pub fn dark() -> Self {
-        Self::resolve(true, None, &[]).expect("the built-in theme is valid")
-    }
+/// The built-in dark theme.
+pub fn dark() -> UiTheme {
+    resolve(true, None, &[]).expect("the built-in theme is valid")
 }
 
 /// Whether `value` suits the variable `name`.
@@ -211,16 +148,6 @@ fn parse_length(value: &str) -> Option<f32> {
     };
     let number: f32 = number.trim().parse().ok()?;
     (number.is_finite() && number >= 0.).then_some(number * unit)
-}
-
-fn to_hsla([r, g, b, a]: Rgba) -> Hsla {
-    let [r, g, b, a] = [r, g, b, a].map(|channel| f32::from(channel) / 255.);
-    GpuiRgba { r, g, b, a }.into()
-}
-
-/// Tailwind's `color/30`: the color at a fraction of its own opacity.
-fn fade(color: Hsla, amount: f32) -> Hsla {
-    Hsla { a: color.a * amount, ..color }
 }
 
 /// One `--name: value;` declaration.
@@ -294,15 +221,12 @@ fn collect(parser: &mut Parser<'_>, block: &str, found: &mut Vec<Declaration>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{Rgba, px};
 
-    fn rgba(color: Hsla) -> [u8; 4] {
-        let GpuiRgba { r, g, b, a } = color.to_rgb();
-        [r, g, b, a].map(|channel| (channel * 255.).round() as u8)
-    }
-
-    fn close(color: Hsla, expected: u32) {
+    fn close(color: Rgba, expected: u32) {
         let expected = expected.to_be_bytes();
-        let actual = rgba(color);
+        let Rgba { r, g, b, a } = color;
+        let actual = [r, g, b, a].map(|channel| (channel * 255.).round() as u8);
         for (a, e) in actual.iter().zip(expected) {
             assert!(a.abs_diff(e) <= 1, "{actual:02x?} is not {expected:02x?}");
         }
@@ -310,20 +234,21 @@ mod tests {
 
     #[test]
     fn built_in_themes_are_shadcn_neutral() {
-        let dark = Theme::resolve(true, None, &[]).unwrap();
-        close(dark.popover, 0x171717ff);
-        close(dark.popover_foreground, 0xfafafaff);
-        close(dark.muted_foreground, 0xa1a1a1ff);
-        close(dark.destructive, 0xff6467ff);
-        close(dark.border, 0xffffff1a);
-        close(dark.button_border, 0xffffff26);
-        assert_eq!(dark.radius_scale, 1.);
+        let dark = resolve(true, None, &[]).unwrap();
+        assert_eq!(dark, UiTheme::neutral_dark());
+        close(dark.colors.popover, 0x171717ff);
+        close(dark.colors.popover_foreground, 0xfafafaff);
+        close(dark.colors.muted_foreground, 0xa1a1a1ff);
+        close(dark.colors.destructive, 0xff6467ff);
+        close(dark.colors.border, 0xffffff1a);
+        close(dark.colors.input, 0xffffff26);
+        assert_eq!(dark.radius.lg, px(10.));
 
-        let light = Theme::resolve(false, None, &[]).unwrap();
-        close(light.popover, 0xffffffff);
-        close(light.popover_foreground, 0x0a0a0aff);
-        close(light.destructive, 0xe7000bff);
-        close(light.button_hover, 0xf5f5f5ff);
+        let light = resolve(false, None, &[]).unwrap();
+        assert_eq!(light, UiTheme::neutral_light());
+        close(light.colors.popover, 0xffffffff);
+        close(light.colors.popover_foreground, 0x0a0a0aff);
+        close(light.control().hover, 0xf5f5f5ff);
     }
 
     #[test]
@@ -331,28 +256,31 @@ mod tests {
         // As catppuccin/shadcn-ui ships them: no selector, Tailwind 3 HSL, comments.
         let file = "--radius: 0.5rem;\n--popover: 240 21.05% 14.90%; /* base */\n--chart-1: 329 21% 37%;";
         for dark in [true, false] {
-            let theme = Theme::resolve(dark, Some(file), &[]).unwrap();
-            close(theme.popover, 0x1e1e2eff);
-            assert_eq!(theme.radius_scale, 0.8);
+            let theme = resolve(dark, Some(file), &[]).unwrap();
+            close(theme.colors.popover, 0x1e1e2eff);
+            assert_eq!(theme.radius.lg, px(8.));
         }
     }
 
     #[test]
     fn root_and_dark_blocks_follow_the_mode() {
         let file = ":root { --popover: #ffffff; --border: #111111; }\n.dark { --popover: oklch(0.205 0 0); }";
-        let dark = Theme::resolve(true, Some(file), &[]).unwrap();
-        close(dark.popover, 0x171717ff);
+        let dark = resolve(true, Some(file), &[]).unwrap();
+        close(dark.colors.popover, 0x171717ff);
         // `.dark` builds on `:root`, as in shadcn/ui.
-        close(dark.border, 0x111111ff);
-        let light = Theme::resolve(false, Some(file), &[]).unwrap();
-        close(light.popover, 0xffffffff);
+        close(dark.colors.border, 0x111111ff);
+        let light = resolve(false, Some(file), &[]).unwrap();
+        close(light.colors.popover, 0xffffffff);
     }
 
     #[test]
     fn overrides_come_last() {
         let overrides = [("popover".to_string(), "hsl(0 100% 50%)".to_string())];
-        let theme = Theme::resolve(true, Some("--popover: #000000;"), &overrides).unwrap();
-        close(theme.popover, 0xff0000ff);
+        let theme = resolve(true, Some("--popover: #000000;"), &overrides).unwrap();
+        close(theme.colors.popover, 0xff0000ff);
+        // Any CSS color our parser reads reaches gpuicn, names included.
+        let overrides = [("primary".to_string(), "rebeccapurple".to_string())];
+        close(resolve(true, None, &overrides).unwrap().colors.primary, 0x663399ff);
     }
 
     #[test]
@@ -365,21 +293,21 @@ mod tests {
             ("radius".to_string(), "0".to_string()),
         ];
         for dark in [true, false] {
-            assert!(Theme::resolve(dark, Some(bare), &[]).is_ok());
-            assert!(Theme::resolve(dark, Some(blocks), &[]).is_ok());
-            assert_eq!(Theme::resolve(dark, Some(blocks), &colors).unwrap().radius_scale, 0.);
+            assert!(resolve(dark, Some(bare), &[]).is_ok());
+            assert!(resolve(dark, Some(blocks), &[]).is_ok());
+            assert_eq!(resolve(dark, Some(blocks), &colors).unwrap().radius.lg, px(0.));
         }
     }
 
     #[test]
     fn mistakes_say_where_they_are() {
-        let error = Theme::resolve(true, Some("\n\n--popover: nonsense;"), &[]).unwrap_err();
+        let error = resolve(true, Some("\n\n--popover: nonsense;"), &[]).unwrap_err();
         assert_eq!(error, "line 3: \"nonsense\" is not a CSS color");
-        let error = Theme::resolve(true, Some("--radius: big;"), &[]).unwrap_err();
+        let error = resolve(true, Some("--radius: big;"), &[]).unwrap_err();
         assert!(error.starts_with("line 1: \"big\" is not a length"));
         let overrides = [("popover-bg".to_string(), "#000".to_string())];
-        assert!(Theme::resolve(true, None, &overrides).unwrap_err().starts_with("popover-bg: not a variable"));
+        assert!(resolve(true, None, &overrides).unwrap_err().starts_with("popover-bg: not a variable"));
         // Variables a toast does not use may hold anything.
-        assert!(Theme::resolve(true, Some("--font-sans: Geist, sans-serif;"), &[]).is_ok());
+        assert!(resolve(true, Some("--font-sans: Geist, sans-serif;"), &[]).is_ok());
     }
 }
