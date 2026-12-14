@@ -2,7 +2,9 @@
 
 A notification daemon for X11 that looks like a [shadcn/ui](https://ui.shadcn.com) toast.
 Written in Rust with [GPUI](https://github.com/zed-industries/gpui), the UI framework
-behind the Zed editor. Inspired by [dunst](https://github.com/dunst-project/dunst).
+behind the Zed editor. Inspired by [dunst](https://github.com/dunst-project/dunst). A
+sibling of [nih-menu](https://github.com/KaliemSB/nih-menu), a launcher in the shadcn/ui
+command menu look.
 
 <p align="center">
   <img src="docs/demo.gif" width="520" alt="Toasts arriving and stacking, the stack expanding on hover, an Undo action, a volume bar updating in place, a toast swiped away, then the same toasts in the light theme and in a custom theme">
@@ -63,7 +65,8 @@ shadcn/ui is a set of components you restyle by changing CSS variables, and nih-
 works the same way. Out of the box it uses shadcn/ui's neutral theme, in dark or light.
 To change it, save any shadcn/ui theme as a file, the CSS you would paste into
 `globals.css`, and point the configuration at it. Put that in `~/.config/nih/config.toml`,
-the file every nih program reads, and the other nih programs get the same theme:
+the file every nih program reads, and [nih-menu](https://github.com/KaliemSB/nih-menu)
+gets the same theme:
 
 ```toml
 # ~/.config/nih/config.toml
@@ -221,7 +224,7 @@ notify-send -h string:x-nih-notifyd-type:success "Deploy finished"
 Copy [`config.example.toml`](config.example.toml) to
 `~/.config/nih/notifyd/config.toml`. It documents every option. The look (`theme`,
 `theme_file`, `[colors]`, `font`) can go in `~/.config/nih/config.toml` instead, shared
-with the other nih programs. A short example:
+with [nih-menu](https://github.com/KaliemSB/nih-menu). A short example:
 
 ```toml
 corner = "top-right"
