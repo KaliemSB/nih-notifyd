@@ -1,0 +1,67 @@
+namespace nih.notifyd
+
+priv fn compare(pattern: str, text: str, is_regex: bool) -> bool {
+    let compiled = Pattern.new(pattern, is_regex) catch { Mistake { .. } => return false }
+    compiled.matches(text)
+}
+
+test "globs match the whole text" {
+    assert compare("Spotify", "Spotify", false)
+    assert !compare("Spotify", "Spotify Premium", false)
+    assert compare("Spot*", "Spotify Premium", false)
+    assert compare("*fy", "Spotify", false)
+    assert compare("*ot*fy*", "Spotify", false)
+    assert compare("S?otify", "Spotify", false)
+    assert !compare("S?tify", "Spotify", false)
+    assert compare("*", "", false)
+    assert compare("a*b*c", "aXbXbXc", false)
+    assert !compare("a*b*c", "aXbXbX", false)
+    assert compare("ação*", "ação concluída", false)
+}
+
+test "regular expressions match the whole text too" {
+    assert compare("fire(fox|bird)", "firefox", true)
+    assert !compare("fire(fox|bird)", "firefox-esr", true)
+    assert compare("fire.*", "firefox-esr", true)
+    let _ = Pattern.new("fire(", true) catch {
+        Mistake { msg } => {
+            assert msg.starts_with("regex parse error: ")
+            return
+        }
+    }
+    assert false
+}
+
+priv fn glob(text: str) -> Option<Pattern> { .Some(Pattern.Glob { text: text.clone() }) }
+
+test "every filter given has to match" {
+    let n = incoming([], [hint("urgency", .Byte(2))], -1)
+    assert Filters.default().matches(n)
+    assert Filters { appname: glob("app"), summary: glob("Ti*"), ..Filters.default() }.matches(n)
+    assert !Filters { appname: glob("app"), summary: glob("Other"), ..Filters.default() }.matches(n)
+    let critical = Filters { msg_urgency: .Some(.Critical), ..Filters.default() }
+    assert critical.matches(n)
+    assert !critical.matches(incoming([], [], -1))
+    assert !Filters { category: glob("im.*"), ..Filters.default() }.matches(n)
+    assert Filters { match_transient: .Some(false), ..Filters.default() }.matches(n)
+}
+
+test "later modifiers win field by field" {
+    let first = Rgba { r: 1, g: 2, b: 3, a: 255 }
+    let second = Rgba { r: 9, g: 9, b: 9, a: 255 }
+    let modifiers = Modifiers {
+        timeout: .Some(Delay.from_seconds(3.0)),
+        skip_display: .Some(true),
+        colors: Colors { background: .Some(first), ..Colors.default() },
+        ..Modifiers.default()
+    }
+    modifiers.apply(Modifiers {
+        timeout: .Some(.Never),
+        colors: Colors { foreground: .Some(second), ..Colors.default() },
+        ..Modifiers.default()
+    })
+    assert modifiers.timeout == .Some(.Never)
+    assert modifiers.skip_display == .Some(true)
+    assert modifiers.colors.background == .Some(first)
+    assert modifiers.colors.foreground == .Some(second)
+}

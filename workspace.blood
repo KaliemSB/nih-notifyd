@@ -1,0 +1,5 @@
+/// nih-notifyd and its own copy of the SVG renderer.
+Workspace {
+    members: [".", "svg"]
+    toolchain: "0.0.19"
+}

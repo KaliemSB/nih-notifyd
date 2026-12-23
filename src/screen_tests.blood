@@ -1,0 +1,40 @@
+namespace nih.notifyd
+
+test "the last dpi set in the X resources counts" {
+    assert resource_dpi("Xft.dpi:\t144\nXcursor.size: 24\n") == .Some(144.0)
+    assert resource_dpi("*dpi: 96\nXft.dpi: 192") == .Some(192.0)
+}
+
+test "resources without a usable dpi give none" {
+    assert resource_dpi("") is .None
+    assert resource_dpi("Xft.antialias: 1\nno colon here") is .None
+    assert resource_dpi("Xft.dpi: large") is .None
+    assert resource_dpi("Xft.dpi: 0") is .None
+    assert resource_dpi("Xft.dpi: -96") is .None
+}
+
+test "the refresh period follows the monitor's mode, and is that of 60 Hz when unknown" {
+    assert refresh_period(148500000, 2200, 1125) == 16666666
+    assert refresh_period(594000000, 2200, 1125) == 4166666
+    assert refresh_period(0, 2200, 1125) == 16666667
+    assert refresh_period(148500000, 0, 0) == 16666667
+    assert refresh_period(148500000, 1, 1) == 1000000
+}
+
+test "frames keep their rhythm, and start a new one after a whole period is missed" {
+    assert frame_after(1000, 1003, 100) == 1100
+    assert frame_after(1000, 1099, 100) == 1100
+    assert frame_after(1000, 1100, 100) == 1200
+    assert frame_after(0, 5000, 100) == 5100
+}
+
+test "a dense monitor enlarges toasts in twelfths" {
+    assert density_scale(1920.0, 1080.0, 508.0, 286.0) == 1.0
+    assert density_scale(3840.0, 2160.0, 508.0, 286.0) == 2.0
+    assert density_scale(2560.0, 1440.0, 508.0, 286.0) == 16.0 / 12.0
+}
+
+test "a sparse monitor and a nonsensical size leave toasts as they are" {
+    assert density_scale(1920.0, 1080.0, 1600.0, 900.0) == 1.0
+    assert density_scale(3840.0, 2160.0, 16.0, 9.0) == 1.0
+}

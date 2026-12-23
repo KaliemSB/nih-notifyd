@@ -1,0 +1,69 @@
+namespace nih.notifyd
+
+/// What the placeholders of `title_format` and `body_format` stand for. The body may carry markup.
+pub struct Fields {
+    pub app_name: str
+    pub summary: str
+    pub body: str
+    pub icon: str
+    pub progress: Option<u8>
+}
+
+/// Expand a format into text that is not parsed as markup afterwards.
+pub fn expand_plain(format: str, fields: Fields) -> str { expand(format, fields, false) }
+
+/// Expand a format into markup. The body is markup already; every other value is escaped, so `R&D <beta>` shows up as that.
+pub fn expand_markup(format: str, fields: Fields) -> str { expand(format, fields, true) }
+
+priv fn expand(format: str, fields: Fields, markup: bool) -> str {
+    let bytes: [u8] = format
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if b != '%' || i >= bytes.len() {
+            out.push_byte(b)
+            continue
+        }
+        let placeholder = bytes[i]
+        i += 1
+        if placeholder == 'a' {
+            out.push_str(plain(fields.app_name, markup))
+        } else if placeholder == 's' {
+            out.push_str(plain(fields.summary, markup))
+        } else if placeholder == 'b' {
+            out.push_str(fields.body)
+        } else if placeholder == 'i' {
+            out.push_str(plain(fields.icon, markup))
+        } else if placeholder == 'I' {
+            out.push_str(plain(file_name(fields.icon), markup))
+        } else if placeholder == 'p' {
+            if fields.progress is .Some(progress) {
+                out.push_str("[")
+                if progress < 100 { out.push_str(" ") }
+                if progress < 10 { out.push_str(" ") }
+                out.push_u64(progress.to_u64())
+                out.push_str("%]")
+            }
+        } else if placeholder == 'n' {
+            if fields.progress is .Some(progress) { out.push_u64(progress.to_u64()) }
+        } else if placeholder == '%' {
+            out.push_byte('%')
+        } else {
+            out.push_byte('%')
+            out.push_byte(placeholder)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn file_name(path: str) -> str {
+    let slash = std.text.rfind(path, "/") ?? return path.clone()
+    path[slash + 1..].clone()
+}
+
+priv fn plain(value: str, markup: bool) -> str {
+    if !markup { return value.clone() }
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}

@@ -1,0 +1,117 @@
+namespace nih.notifyd
+
+priv fn range_of(text: str, part: str) -> Range {
+    let start = find_from(text, part, 0) ?? 9999
+    Range { start, end: start + part.len() }
+}
+
+priv fn link_to(text: str, label: str, url: str) -> Link { Link { range: range_of(text, label), url: url.clone() } }
+
+priv fn run_of(text: str, part: str, bold: bool, italic: bool, underline: bool) -> StyleRun {
+    StyleRun { range: range_of(text, part), style: Style { bold, italic, underline } }
+}
+
+test "tags are stripped and their text kept" {
+    assert to_plain("<b>Ada</b>: see <a href=\"https://x.test/?a=1\">this</a>") == "Ada: see this"
+    assert to_plain("one<br/>two<BR>three") == "one\ntwo\nthree"
+    assert to_plain("<span foreground=\"red\">text</span>") == "text"
+}
+
+test "entities are decoded" {
+    assert to_plain("Tom &amp; Jerry &lt;3 &#233;&#x41;") == "Tom & Jerry <3 éA"
+}
+
+test "literal angle brackets and ampersands are left alone" {
+    assert to_plain("1 < 2 and 3 > 2") == "1 < 2 and 3 > 2"
+    assert to_plain("i <3 you") == "i <3 you"
+    assert to_plain("R&D; AT&T") == "R&D; AT&T"
+}
+
+test "bold, italic and underline become style runs" {
+    let parsed = parse_markup("plain <b>bold</b> <I>italic</I> <u>under</u> end")
+    assert parsed.text == "plain bold italic under end"
+    assert parsed.styles == [
+        run_of(parsed.text, "bold", true, false, false),
+        run_of(parsed.text, "italic", false, true, false),
+        run_of(parsed.text, "under", false, false, true),
+    ]
+}
+
+test "nested styles split into runs that do not overlap" {
+    let parsed = parse_markup("<b>one <i>two</i> three</b>")
+    assert parsed.styles == [
+        run_of(parsed.text, "one ", true, false, false),
+        run_of(parsed.text, "two", true, true, false),
+        run_of(parsed.text, " three", true, false, false),
+    ]
+    let nested = parse_markup("<b>a<b>b</b>c</b>d")
+    assert nested.styles == [run_of(nested.text, "abc", true, false, false)]
+}
+
+test "unbalanced style tags are tolerated" {
+    let parsed = parse_markup("a </b>b <i>c")
+    assert parsed.text == "a b c"
+    assert parsed.styles == [run_of(parsed.text, "c", false, true, false)]
+}
+
+test "anchors become links over their label" {
+    let parsed = parse_markup("  <b>Ada</b>: see <a href=\"https://x.test/?a=1&amp;b=2\">this pull</a> &amp; reply")
+    assert parsed.text == "Ada: see this pull & reply"
+    assert parsed.links == [link_to(parsed.text, "this pull", "https://x.test/?a=1&b=2")]
+    assert parsed.styles == [run_of(parsed.text, "Ada", true, false, false)]
+}
+
+test "anchor attributes are read loosely" {
+    let parsed = parse_markup("<A class='x' data-href=\"https://wrong.test\" HREF = 'mailto:a@b.test'>mail</A>")
+    assert parsed.links == [link_to(parsed.text, "mail", "mailto:a@b.test")]
+    let unclosed = parse_markup("go <a href=\"http://x.test\">here")
+    assert unclosed.links == [link_to(unclosed.text, "here", "http://x.test")]
+}
+
+test "links that would not open a web page or mail are plain text" {
+    for target in ["file:///etc/passwd", "javascript:alert(1)", "steam://run/1", "/bin/sh", "", "https://"] {
+        assert parse_markup("<a href=\"$target\">click</a>") == RichText { text: "click", ..RichText.default() }
+    }
+    assert parse_markup("<a>no target</a>").links.len() == 0
+}
+
+test "bare URLs become links without trailing punctuation" {
+    let parsed = parse_markup("see https://x.test/a?b=1, then (http://y.test/path). done")
+    assert parsed.links == [
+        link_to(parsed.text, "https://x.test/a?b=1", "https://x.test/a?b=1"),
+        link_to(parsed.text, "http://y.test/path", "http://y.test/path"),
+    ]
+    assert parse_markup("just https:// alone").links.len() == 0
+}
+
+test "a URL used as an anchor label is linked once to the anchor target" {
+    let parsed = parse_markup("<a href=\"https://real.test\">https://shown.test</a>")
+    assert parsed.links == [link_to(parsed.text, "https://shown.test", "https://real.test")]
+}
+
+test "images leave their alternative text in the body" {
+    let parsed = parse_markup("look: <img src=\"/tmp/cat.png\" alt=\"a cat\"/> and <img src='/tmp/dog.png'>")
+    assert parsed.text == "look: a cat and"
+    assert parsed.images == [
+        BodyImage { source: "/tmp/cat.png", alt: range_of(parsed.text, "a cat") },
+        BodyImage { source: "/tmp/dog.png", alt: Range { start: 15, end: 15 } },
+    ]
+}
+
+test "removing a range moves what follows and drops what was inside" {
+    let parsed = parse_markup("<img src=\"/a.png\" alt=\"pic\"> <b>bold</b> <a href=\"https://x.test\">link</a>")
+    assert parsed.text == "pic bold link"
+    let alt = parsed.images[0].alt
+    parsed.remove(alt)
+    parsed.trim()
+    assert parsed.text == "bold link"
+    assert parsed.styles == [run_of(parsed.text, "bold", true, false, false)]
+    assert parsed.links == [link_to(parsed.text, "link", "https://x.test")]
+    assert parsed.images[0].alt.is_empty()
+}
+
+test "trimming keeps ranges on the text" {
+    let parsed = parse_markup("  \n<b> padded </b>  ")
+    assert parsed.text == "padded"
+    assert parsed.styles == [run_of(parsed.text, "padded", true, false, false)]
+}

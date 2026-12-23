@@ -1,0 +1,38 @@
+namespace nih.notifyd
+
+priv fn held_by(fullscreen: Fullscreen, override_pause_level: u32) -> Notification needs { std.sys.Fs } {
+    let request = Request { app_name: "test", app_icon: "", summary: "s", body: "b", actions: [], hints: [], expire_timeout: -1 }
+    let n = Incoming.from_request(1, request, 0).present(Config.default())
+    n.fullscreen = fullscreen
+    n.override_pause_level = override_pause_level
+    n
+}
+
+test "fullscreen holds delay and pushback but only pushback leaves" {
+    provide { std.sys.Fs.Empty } {
+        let windowed = Gate { pause_level: 0, fullscreen: false }
+        let fullscreen = Gate { pause_level: 0, fullscreen: true }
+        let policies: [Fullscreen] = [.Show, .Delay, .Pushback]
+        for policy in policies {
+            assert windowed.may_appear(held_by(policy, 0))
+            assert windowed.may_stay(held_by(policy, 0))
+        }
+        assert fullscreen.may_appear(held_by(.Show, 0))
+        assert !fullscreen.may_appear(held_by(.Delay, 0))
+        assert !fullscreen.may_appear(held_by(.Pushback, 0))
+        assert fullscreen.may_stay(held_by(.Delay, 0))
+        assert !fullscreen.may_stay(held_by(.Pushback, 0))
+    }
+}
+
+test "pausing and fullscreen both have to allow it" {
+    provide { std.sys.Fs.Empty } {
+        let paused = Gate { pause_level: 50, fullscreen: false }
+        assert !paused.may_appear(held_by(.Show, 10))
+        assert !paused.may_stay(held_by(.Show, 10))
+        assert paused.may_appear(held_by(.Show, 60))
+        let both = Gate { pause_level: 50, fullscreen: true }
+        assert !both.may_appear(held_by(.Delay, 60))
+        assert both.may_appear(held_by(.Show, 60))
+    }
+}

@@ -1,0 +1,306 @@
+namespace nih.notifyd
+
+/// A mistake in a configuration or theme file, with where it is.
+@derive(Eq, std.Show)
+pub struct Mistake {
+    pub msg: str
+}
+
+/// The colors and radius of the toasts: shadcn/ui's CSS variables.
+@derive(Copy, Eq, std.Show)
+pub struct Theme {
+    pub dark: bool
+    pub background: Rgba
+    pub foreground: Rgba
+    pub popover: Rgba
+    pub popover_foreground: Rgba
+    pub primary: Rgba
+    pub muted: Rgba
+    pub muted_foreground: Rgba
+    pub accent: Rgba
+    pub destructive: Rgba
+    pub border: Rgba
+    pub input: Rgba
+    /// In pixels.
+    pub radius: f64
+}
+
+/// The variables a toast uses, without their leading `--`. Others in a theme file are ignored.
+priv const VARIABLES: str = "radius, background, foreground, popover, popover-foreground, primary, muted, muted-foreground, accent, destructive, border, input"
+
+/// One source of theme variables.
+pub enum Layer {
+    /// A theme file's CSS; mistakes read `{place}line N: ...`.
+    Css { css: str, place: str }
+    /// Single variables; mistakes read `{place}{variable}: ...`. One that toasts do not use is refused unless the colors are `shared`.
+    Colors { colors: Vec<NamedColor>, place: str, shared: bool }
+}
+
+@derive(Eq, std.Show)
+pub struct NamedColor {
+    pub name: str
+    pub value: str
+}
+
+priv fn opaque(r: u8, g: u8, b: u8) -> Rgba { Rgba { r, g, b, a: 255 } }
+
+priv fn gray(level: u8) -> Rgba { opaque(level, level, level) }
+
+/// shadcn/ui's neutral theme.
+pub fn Theme.neutral(dark: bool) -> Theme {
+    if dark {
+        return Theme {
+            dark: true,
+            background: gray(0x0a),
+            foreground: gray(0xfa),
+            popover: gray(0x17),
+            popover_foreground: gray(0xfa),
+            primary: gray(0xe5),
+            muted: gray(0x26),
+            muted_foreground: gray(0xa1),
+            accent: gray(0x26),
+            destructive: opaque(0xff, 0x64, 0x67),
+            border: Rgba { r: 255, g: 255, b: 255, a: 0x1a },
+            input: Rgba { r: 255, g: 255, b: 255, a: 0x26 },
+            radius: 10.0,
+        }
+    }
+    Theme {
+        dark: false,
+        background: gray(0xff),
+        foreground: gray(0x0a),
+        popover: gray(0xff),
+        popover_foreground: gray(0x0a),
+        primary: gray(0x17),
+        muted: gray(0xf5),
+        muted_foreground: gray(0x73),
+        accent: gray(0xf5),
+        destructive: opaque(0xdc, 0x26, 0x26),
+        border: gray(0xe5),
+        input: gray(0xe5),
+        radius: 10.0,
+    }
+}
+
+/// shadcn/ui's neutral theme for dark or light mode, then each layer in order, overriding the ones before.
+pub fn resolve_theme(dark: bool, layers: Vec<Layer>) -> Theme fails { Mistake } {
+    let theme = Theme.neutral(dark)
+    for layer in layers {
+        match layer {
+            .Css { css, place } => {
+                for declaration in declarations(css) {
+                    let applies = declaration.block == "" || declaration.block == ":root" || (dark && declaration.block == ".dark")
+                    if !applies { continue }
+                    let _ = theme.set(declaration.name, declaration.value) catch {
+                        Mistake { msg } => fail Mistake { msg: "${place}line ${declaration.line}: $msg" },
+                    }
+                }
+            }
+            .Colors { colors, place, shared } => {
+                for color in colors {
+                    let known = theme.set(color.name, color.value) catch {
+                        Mistake { msg } => fail Mistake { msg: "$place${color.name}: $msg" },
+                    }
+                    if known { continue }
+                    if !shared {
+                        fail Mistake { msg: "$place${color.name}: not a variable a toast uses; expected one of $VARIABLES" }
+                    }
+                    let _ = color_of(color.value) catch {
+                        Mistake { msg } => fail Mistake { msg: "$place${color.name}: $msg" },
+                    }
+                }
+            }
+        }
+    }
+    theme
+}
+
+/// Set the variable `name`, or say that there is none of that name.
+priv fn Theme.set(mut theme: Theme, name: str, value: str) -> bool fails { Mistake } {
+    match name {
+        "radius" => {
+            theme.radius = length_of(value) ?? fail Mistake { msg: "${quoted(value)} is not a length like 0.625rem or 10px" }
+        }
+        "background" => { theme.background = color_of(value)? }
+        "foreground" => { theme.foreground = color_of(value)? }
+        "popover" => { theme.popover = color_of(value)? }
+        "popover-foreground" => { theme.popover_foreground = color_of(value)? }
+        "primary" => { theme.primary = color_of(value)? }
+        "muted" => { theme.muted = color_of(value)? }
+        "muted-foreground" => { theme.muted_foreground = color_of(value)? }
+        "accent" => { theme.accent = color_of(value)? }
+        "destructive" => { theme.destructive = color_of(value)? }
+        "border" => { theme.border = color_of(value)? }
+        "input" => { theme.input = color_of(value)? }
+        _ => return false,
+    }
+    true
+}
+
+pub fn color_of(value: str) -> Rgba fails { Mistake } {
+    parse_color(value) ?? fail Mistake { msg: "${quoted(value)} is not a CSS color" }
+}
+
+/// A length in pixels: `rem` (16 pixels), `px`, or a bare 0.
+priv fn length_of(value: str) -> Option<f64> {
+    let text = value.trim()
+    if number(text) is .Some(bare) { return if bare == 0.0 { .Some(0.0) } else { .None } }
+    let (digits, unit): (str, f64) = if text.ends_with("rem") {
+        (text[0..text.len() - 3].trim().clone(), 16.0)
+    } else if text.ends_with("px") {
+        (text[0..text.len() - 2].trim().clone(), 1.0)
+    } else {
+        return .None
+    }
+    let length = number(digits)?
+    if length >= 0.0 { .Some(length * unit) } else { .None }
+}
+
+/// One `--name: value;` declaration.
+priv struct Declaration {
+    /// Selector of the block it is in, such as `:root` or `.dark`; empty outside any block.
+    block: str
+    /// Without the leading `--`.
+    name: str
+    value: str
+    line: u64
+}
+
+/// A style sheet with its comments blanked out.
+priv struct Sheet {
+    text: str
+    at: u64
+    line: u64
+}
+
+/// Every custom property declared in `css`, at the top level or one block deep.
+priv fn declarations(css: str) -> Vec<Declaration> {
+    let sheet = Sheet { text: without_comments(css), at: 0, line: 1 }
+    let found: Vec<Declaration> = []
+    sheet.collect("", mut found)
+    found
+}
+
+priv fn without_comments(css: str) -> str {
+    let bytes: [u8] = css
+    let out = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if quote == 0 && b == '/' && i + 1 < bytes.len() && bytes[i + 1] == '*' {
+            let end = find_from(css, "*/", i + 2) ?? bytes.len() - 2
+            while i < end + 2 {
+                out.push_byte(if bytes[i] == '\n' { '\n' } else { ' ' })
+                i += 1
+            }
+            continue
+        }
+        if quote != 0 {
+            if b == quote || b == '\n' { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    let c = std.text.ascii_lower(b)
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c >= 128
+}
+
+/// Read declarations up to the end of the sheet, or of `block` when inside one.
+priv fn Sheet.collect(mut sheet: Sheet, block: str, mut found: Vec<Declaration>) {
+    let bytes: [u8] = sheet.text.clone()
+    let selector = ""
+    while sheet.at < bytes.len() {
+        let b = bytes[sheet.at]
+        if b == '\n' { sheet.line += 1 }
+        if is_name_byte(b) {
+            let start = sheet.at
+            while sheet.at < bytes.len() && is_name_byte(bytes[sheet.at]) { sheet.at += 1 }
+            let name = sheet.text[start..sheet.at].clone()
+            if !name.starts_with("--") {
+                selector.push(name)
+                continue
+            }
+            selector = ""
+            let line = sheet.line
+            while sheet.at < bytes.len() && is_space(bytes[sheet.at]) {
+                if bytes[sheet.at] == '\n' { sheet.line += 1 }
+                sheet.at += 1
+            }
+            if sheet.at >= bytes.len() || bytes[sheet.at] != ':' { continue }
+            sheet.at += 1
+            let value_start = sheet.at
+            sheet.skip_value()
+            let value = sheet.text[value_start..sheet.at].trim().clone()
+            if sheet.at < bytes.len() && bytes[sheet.at] == ';' { sheet.at += 1 }
+            while name.starts_with("--") { name = name[2..].clone() }
+            found.push(Declaration { block: block.clone(), name, value, line })
+            continue
+        }
+        if b == '}' && block.len() > 0 { return }
+        sheet.at += 1
+        if b == '{' {
+            if block.len() == 0 && selector.len() > 0 {
+                sheet.collect(selector, mut found)
+            } else {
+                sheet.skip_block()
+            }
+            if sheet.at < bytes.len() { sheet.at += 1 }
+            selector = ""
+        } else if b == ';' {
+            selector = ""
+        } else if !is_space(b) {
+            selector.push(sheet.text[sheet.at - 1..sheet.at])
+        }
+    }
+}
+
+/// To the `;` or closing brace that ends a value.
+priv fn Sheet.skip_value(mut sheet: Sheet) {
+    let bytes: [u8] = sheet.text.clone()
+    let depth: u64 = 0
+    let quote: u8 = 0
+    while sheet.at < bytes.len() {
+        let b = bytes[sheet.at]
+        if b == '\n' { sheet.line += 1 }
+        if quote != 0 {
+            if b == quote || b == '\n' { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '(' || b == '[' || b == '{' {
+            depth += 1
+        } else if b == ')' || b == ']' || b == '}' {
+            if depth == 0 {
+                if b == '}' { return }
+            } else {
+                depth -= 1
+            }
+        } else if b == ';' && depth == 0 {
+            return
+        }
+        sheet.at += 1
+    }
+}
+
+/// To the brace that closes the block just entered.
+priv fn Sheet.skip_block(mut sheet: Sheet) {
+    let bytes: [u8] = sheet.text.clone()
+    let depth: u64 = 0
+    while sheet.at < bytes.len() {
+        let b = bytes[sheet.at]
+        if b == '\n' { sheet.line += 1 }
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            if depth == 0 { return }
+            depth -= 1
+        }
+        sheet.at += 1
+    }
+}

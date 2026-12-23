@@ -1,0 +1,77 @@
+namespace nih.notifyd
+
+/// FriBidi: which parts of a text run right to left.
+pub extern service Bidi {
+    fn types(@ptr text: [u32], length: i32, @ptr mut types: [u32]) = "fribidi_get_bidi_types";
+    fn brackets(@ptr text: [u32], length: i32, @ptr types: [u32], @ptr mut brackets: [u32]) = "fribidi_get_bracket_types";
+    fn levels(@ptr types: [u32], @ptr brackets: [u32], length: i32, mut base: u32, @ptr mut levels: [i8]) -> i8 = "fribidi_get_par_embedding_levels_ex";
+}
+
+/// The base direction is that of the first letter, left to right without one.
+priv const BY_FIRST_LETTER: u32 = 0x40
+/// The first letter of a script written right to left; everything before it runs left to right.
+priv const FIRST_RIGHT_TO_LEFT: u32 = 0x590
+
+/// The embedding level of each byte of a line, odd where it runs right to left. Empty when all of it runs left to right.
+pub fn direction_levels(line: str) -> Vec<u8> needs { Bidi } {
+    let text: Vec<u32> = []
+    let highest: u32 = 0
+    for c: u32 in line.chars() {
+        text.push(c)
+        highest = std.num.max(highest, c)
+    }
+    if highest < FIRST_RIGHT_TO_LEFT { return [] }
+    let types: Vec<u32> = []
+    let brackets: Vec<u32> = []
+    let levels: Vec<i8> = []
+    for _ in text {
+        types.push(0)
+        brackets.push(0)
+        levels.push(0)
+    }
+    let length = text.len().to_i32()
+    let base = BY_FIRST_LETTER
+    Bidi.types(text, length, mut types)
+    Bidi.brackets(text, length, types, mut brackets)
+    if Bidi.levels(types, brackets, length, mut base, mut levels) <= 1 { return [] }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    for c: u32 in line.chars() {
+        let level = levels[i].to_u8()
+        let size: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        for _ in 0..size { out.push(level) }
+        i += 1
+    }
+    out
+}
+
+/// Turn a row from reading order into the order it is drawn in, and place it from the left.
+pub fn arrange_row(mut glyphs: Vec<Glyph>) -> f64 {
+    let highest: u8 = 0
+    for glyph in glyphs { highest = std.num.max(highest, glyph.level) }
+    let level = highest
+    while level > 0 {
+        let from: u64 = 0
+        while from < glyphs.len() {
+            let to = from
+            while to < glyphs.len() && glyphs[to].level >= level { to += 1 }
+            let a = from
+            let b = to
+            while a + 1 < b {
+                b -= 1
+                let kept = glyphs[a]
+                glyphs[a] = glyphs[b]
+                glyphs[b] = kept
+                a += 1
+            }
+            from = to + 1
+        }
+        level -= 1
+    }
+    let pen: f64 = 0.0
+    for glyph in mut glyphs {
+        glyph.x = pen + glyph.offset
+        pen += glyph.advance
+    }
+    pen
+}

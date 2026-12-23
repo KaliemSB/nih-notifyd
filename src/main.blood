@@ -1,0 +1,74 @@
+/// `nih-notifyd`: shadcn/ui-styled desktop notifications for X11.
+namespace nih.notifyd
+
+priv const USAGE: str = "Usage: nih-notifyd [OPTIONS]
+
+Options:
+  -c, --config PATH  Read this configuration file instead of
+                     $$XDG_CONFIG_HOME/nih/notifyd/config.toml. The file
+                     shared by the nih programs, $$XDG_CONFIG_HOME/nih/config.toml,
+                     is read either way
+      --demo         Show sample notifications instead of serving D-Bus
+  -h, --help         Print this help
+  -V, --version      Print the version
+
+Signals:
+  SIGUSR1  pause notifications
+  SIGUSR2  resume notifications
+  SIGHUP   reload the configuration
+
+Control a running daemon with nih-notifyctl."
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.Unsafe } {
+        provide { FontLibraries, Dbus, Xcb, Waiting } {
+            run() catch {
+                Mistake { msg } => {
+                    std.sys.Stdio.eprintln("nih-notifyd: $msg")
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { System, std.Unsafe } fails { Mistake } {
+    let path = own_config_path()
+    let demo = false
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(argument) {
+        i += 1
+        match argument {
+            "-c" | "--config" => {
+                path = std.sys.Env.arg(i) ?? fail Mistake { msg: "$argument needs a path\n\n$USAGE" }
+                i += 1
+            }
+            "--demo" => { demo = true }
+            "-h" | "--help" => {
+                print("$USAGE\n")?
+                return 0
+            }
+            "-V" | "--version" => {
+                print("nih-notifyd $VERSION\n")?
+                return 0
+            }
+            _ => fail Mistake { msg: "unknown argument ${quoted(argument)}\n\n$USAGE" },
+        }
+    }
+    let old = former_config_path()
+    if is_present(old) && !is_present(path) {
+        std.sys.Stdio.eprintln("nih-notifyd: $old is no longer read; move it to $path")
+    }
+    let config = Config.load(path)?
+    let signals = std.sys.Signals.open([.Usr1, .Usr2, .Hup]) catch {
+        std.sys.IoError { .. } => fail Mistake { msg: "cannot listen for signals" },
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let daemon = Daemon.start(config, path, demo)?
+    fail Mistake { msg: daemon.run(signals) }
+}
+
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { Mistake } {
+    std.sys.Stdio.write_out(text) catch { _ => fail Mistake { msg: "cannot write to standard output" } }
+}

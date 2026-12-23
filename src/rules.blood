@@ -1,0 +1,182 @@
+namespace nih.notifyd
+
+/// How long a toast stays when nobody closes it.
+@derive(Copy, Eq, std.Show)
+pub enum Delay {
+    Never
+    After { ns: u64 }
+}
+
+/// Longer delays are cut to a century, so adding one to a clock never overflows.
+priv const MAX_DELAY_NS: f64 = 3.0e18
+
+/// Zero means the notification stays until it is closed.
+pub fn Delay.from_seconds(seconds: f64) -> Delay {
+    if seconds <= 0.0 { return .Never }
+    .After(std.f64.min(seconds * 1000000000.0, MAX_DELAY_NS).to_u64())
+}
+
+/// Colors that replace the theme's for one notification.
+@derive(Copy, Eq, std.Show, std.Default)
+pub struct Colors {
+    pub background: Option<Rgba>
+    pub foreground: Option<Rgba>
+    /// The toast's border.
+    pub frame: Option<Rgba>
+    /// The progress bar's indicator.
+    pub highlight: Option<Rgba>
+}
+
+/// How a filter compares text: shell-style wildcards, or regular expressions when the configuration asks for them.
+pub enum Pattern {
+    /// `*` matches any run of characters, `?` any single one.
+    Glob { text: str }
+    Regex { matcher: regex.Matcher }
+}
+
+pub fn Pattern.new(text: str, is_regex: bool) -> Pattern fails { Mistake } {
+    if !is_regex { return Pattern.Glob { text: text.clone() } }
+    let whole = "^(?:$text)$$"
+    let matcher = regex.Matcher.compile(whole, regex.CompileOptions { budget: regex.BudgetMode.Runtime }) catch {
+        regex.Refused { why, .. } => fail Mistake { msg: "regex parse error: $why" },
+    }
+    Pattern.Regex { matcher }
+}
+
+pub fn Pattern.matches(pattern: Pattern, text: str) -> bool {
+    match pattern {
+        .Glob(glob) => glob_matches(glob, text),
+        .Regex(matcher) => matcher.matches(text),
+    }
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() { out.push(c) }
+    out
+}
+
+priv fn glob_matches(glob: str, text: str) -> bool {
+    let pattern = scalars(glob)
+    let subject = scalars(text)
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: Option<u64> = .None
+    let swallowed: u64 = 0
+    while t < subject.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == subject[t]) {
+            p += 1
+            t += 1
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = .Some(p)
+            swallowed = t
+            p += 1
+        } else if star is .Some(at) {
+            swallowed += 1
+            p = at + 1
+            t = swallowed
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// Which notifications a rule applies to. Every filter given has to match.
+@derive(std.Default)
+pub struct Filters {
+    pub appname: Option<Pattern>
+    pub summary: Option<Pattern>
+    pub body: Option<Pattern>
+    pub icon: Option<Pattern>
+    pub category: Option<Pattern>
+    pub desktop_entry: Option<Pattern>
+    pub stack_tag: Option<Pattern>
+    /// The urgency the notification was sent with.
+    pub msg_urgency: Option<Urgency>
+    pub match_transient: Option<bool>
+}
+
+priv fn accepts(pattern: Option<Pattern>, value: str) -> bool {
+    if pattern is .Some(wanted) { wanted.matches(value) } else { true }
+}
+
+/// A hint the notification lacks compares as nothing.
+priv fn accepts_hint(pattern: Option<Pattern>, value: Option<str>) -> bool {
+    if value is .Some(given) { accepts(pattern, given) } else { accepts(pattern, "") }
+}
+
+pub fn Filters.matches(filters: Filters, n: Incoming) -> bool {
+    if filters.msg_urgency is .Some(urgency) && urgency != n.urgency { return false }
+    if filters.match_transient is .Some(transient) && transient != n.transient { return false }
+    accepts(filters.appname, n.app_name)
+        && accepts(filters.summary, n.summary)
+        && accepts(filters.body, n.body)
+        && accepts(filters.icon, n.app_icon)
+        && accepts_hint(filters.category, n.category)
+        && accepts_hint(filters.desktop_entry, n.desktop_entry)
+        && accepts_hint(filters.stack_tag, n.stack_tag)
+}
+
+/// What a rule, or a per-urgency section, changes. Unset fields leave things as they are.
+@derive(Eq, std.Show, std.Default)
+pub struct Modifiers {
+    /// Auto-dismiss delay when the sender leaves it to the server.
+    pub timeout: Option<Delay>
+    /// Auto-dismiss delay whatever the sender asked for.
+    pub override_timeout: Option<Delay>
+    pub urgency: Option<Urgency>
+    pub colors: Colors
+    pub kind: Option<Kind>
+    pub title_format: Option<str>
+    pub body_format: Option<str>
+    /// Replaces the notification's icon.
+    pub new_icon: Option<str>
+    /// Used when the notification has no icon or image.
+    pub default_icon: Option<str>
+    pub skip_display: Option<bool>
+    pub history_ignore: Option<bool>
+    pub set_stack_tag: Option<str>
+    pub set_category: Option<str>
+    pub set_transient: Option<bool>
+    pub script: Option<str>
+    pub override_pause_level: Option<u32>
+    pub fullscreen: Option<Fullscreen>
+}
+
+priv fn lay<T: std.Clone>(mut under: Option<T>, over: Option<T>) {
+    if over is .Some(value) { under = .Some(value.clone()) }
+}
+
+/// Lay `other` over these: whatever it sets wins.
+pub fn Modifiers.apply(mut m: Modifiers, other: Modifiers) {
+    lay(mut m.timeout, other.timeout)
+    lay(mut m.override_timeout, other.override_timeout)
+    lay(mut m.urgency, other.urgency)
+    lay(mut m.colors.background, other.colors.background)
+    lay(mut m.colors.foreground, other.colors.foreground)
+    lay(mut m.colors.frame, other.colors.frame)
+    lay(mut m.colors.highlight, other.colors.highlight)
+    lay(mut m.kind, other.kind)
+    lay(mut m.title_format, other.title_format)
+    lay(mut m.body_format, other.body_format)
+    lay(mut m.new_icon, other.new_icon)
+    lay(mut m.default_icon, other.default_icon)
+    lay(mut m.skip_display, other.skip_display)
+    lay(mut m.history_ignore, other.history_ignore)
+    lay(mut m.set_stack_tag, other.set_stack_tag)
+    lay(mut m.set_category, other.set_category)
+    lay(mut m.set_transient, other.set_transient)
+    lay(mut m.script, other.script)
+    lay(mut m.override_pause_level, other.override_pause_level)
+    lay(mut m.fullscreen, other.fullscreen)
+}
+
+pub struct Rule {
+    pub name: str
+    /// Disabled rules are skipped. Toggled at runtime with `nih-notifyctl rule`.
+    pub enabled: bool
+    pub filters: Filters
+    pub modifiers: Modifiers
+}

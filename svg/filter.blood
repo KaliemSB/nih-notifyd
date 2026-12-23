@@ -1,0 +1,359 @@
+/// Filters: blur, color matrix, offset, flood, merge, composite, blend and drop shadow. Any other step passes its input on.
+namespace svg
+
+/// A step's picture: premultiplied sRGB, four numbers a pixel, each from 0 to 1.
+priv struct FilterImage {
+    width: u64
+    height: u64
+    values: Vec<f64>
+}
+
+priv struct FilterResult {
+    name: Span
+    picture: FilterImage
+}
+
+priv fn FilterImage.like(picture: FilterImage) -> FilterImage {
+    FilterImage { width: picture.width, height: picture.height, values: Vec.filled<f64>(picture.values.len(), 0.0) }
+}
+
+priv fn FilterImage.of(canvas: Canvas) -> FilterImage {
+    let values: Vec<f64> = Vec.with_capacity(canvas.pixels.len())
+    for b in canvas.pixels { values.push(b.to_f64() / 255.0) }
+    FilterImage { width: canvas.width, height: canvas.height, values }
+}
+
+/// Run a filter over a layer.
+priv fn run_filter(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], at: u64, vp: Viewport, tf: Transform, box: BBox, mut canvas: Canvas,
+) {
+    let range = attrs_of(data, events, event_attrs, at, "filter") ?? return
+    let own = event_attrs[range.from..range.to]
+    let area = effect_area(data, own, vp, !attr_is(data, own, "filterUnits", "userSpaceOnUse"), box)
+    keep_area(mut canvas, tf, area)
+    let unit = tf.stretch()
+    if attr_is(data, own, "primitiveUnits", "objectBoundingBox") { unit = Pt { x: unit.x * box.width(), y: unit.y * box.height() } }
+    let source = FilterImage.of(canvas)
+    let last = source.clone()
+    let results: Vec<FilterResult> = []
+    let end = element_end(events, at)
+    let i = at + 1
+    while i < end {
+        let here = i
+        i = element_end(events, here)
+        let .Open { name, attr_start, attr_len: count, .. } = events[here] else { break }
+        let attrs = event_attrs[attr_start..attr_start + count]
+        let step = Step { linear: !is_plain(data, attrs, own), unit }
+        let input = chosen(data, attrs, "in", source, last, results)
+        let tag = local_name(data, name)
+        let made = if span_eq(data, tag, "feMerge") {
+            merged(data, events, event_attrs, here, source, last, results)
+        } else if span_eq(data, tag, "feComposite") {
+            composited(data, attrs, step, input, chosen(data, attrs, "in2", source, last, results))
+        } else if span_eq(data, tag, "feBlend") {
+            blended(data, attrs, step, input, chosen(data, attrs, "in2", source, last, results))
+        } else {
+            step.run(data, tag, attrs, input)
+        }
+        last = made
+        if find_attr(data, attrs, "result") is .Some(result) && results.len() < MAX_RESULTS {
+            results.push(FilterResult { name: trim_span(data, result), picture: last.clone() })
+        }
+    }
+    for n in 0..canvas.pixels.len() { canvas.pixels[n] = (std.f64.clamp(last.values[n], 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+    keep_area(mut canvas, tf, area)
+}
+
+/// Whether a step works on colors as they are, rather than on amounts of light.
+priv fn is_plain(data: [u8], attrs: [XmlAttr], own: [XmlAttr]) -> bool {
+    let space = property(data, attrs, "color-interpolation-filters")
+    if space is .None { space = property(data, own, "color-interpolation-filters") }
+    if space is .Some(name) { span_eq(data, name, "sRGB") } else { false }
+}
+
+/// The input an attribute names: the drawing, its outline, an earlier result, or what the last step made.
+priv fn chosen(
+    data: [u8], attrs: [XmlAttr], attribute: str, source: FilterImage, last: FilterImage, results: Vec<FilterResult>,
+) -> FilterImage {
+    let raw = find_attr(data, attrs, attribute) ?? return last.clone()
+    let name = trim_span(data, raw)
+    if span_eq(data, name, "SourceGraphic") { return source.clone() }
+    if span_eq(data, name, "SourceAlpha") { return source.outline([0.0, 0.0, 0.0, 1.0]) }
+    let n = results.len()
+    while n > 0 {
+        n -= 1
+        if spans_eq(data, results[n].name, name) { return results[n].picture.clone() }
+    }
+    last.clone()
+}
+
+/// A picture's shape in one color.
+priv fn FilterImage.outline(picture: FilterImage, color: [f64; 4]) -> FilterImage {
+    let out = picture.like()
+    for i in 0..picture.values.len() / 4 {
+        let alpha = picture.values[i * 4 + 3] * color[3]
+        for c in 0..3 { out.values[i * 4 + c] = color[c] * alpha }
+        out.values[i * 4 + 3] = alpha
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Step {
+    linear: bool
+    /// Pixels to a unit of the step's lengths.
+    unit: Pt
+}
+
+priv fn Step.run(step: Step, data: [u8], tag: Span, attrs: [XmlAttr], move input: FilterImage) -> FilterImage {
+    if span_eq(data, tag, "feGaussianBlur") {
+        let spread = step.spread(data, attrs)
+        return step.on_light(input, |picture| picture.blurred(spread))
+    }
+    if span_eq(data, tag, "feColorMatrix") {
+        let matrix = color_matrix(data, attrs) ?? return input
+        return step.on_light(input, |picture| picture.recolored(matrix))
+    }
+    if span_eq(data, tag, "feOffset") { return input.shifted(step.shift(data, attrs, 0.0)) }
+    if span_eq(data, tag, "feFlood") {
+        let color = flood(data, attrs)
+        let out = input.like()
+        for i in 0..out.values.len() / 4 {
+            for c in 0..3 { out.values[i * 4 + c] = color[c] * color[3] }
+            out.values[i * 4 + 3] = color[3]
+        }
+        return out
+    }
+    if span_eq(data, tag, "feDropShadow") {
+        let spread = step.spread(data, attrs)
+        let shadow = input.outline(flood(data, attrs)).blurred(spread).shifted(step.shift(data, attrs, 2.0))
+        return input.over(shadow)
+    }
+    input
+}
+
+/// Do something to a picture in the color space the step asks for.
+priv fn Step.on_light(step: Step, move picture: FilterImage, work: |FilterImage| -> FilterImage) -> FilterImage {
+    if !step.linear { return work(picture) }
+    picture.convert(to_light)
+    let out = work(picture)
+    out.convert(from_light)
+    out
+}
+
+/// Pass every color through a curve.
+priv fn FilterImage.convert(mut picture: FilterImage, curve: |f64| -> f64) {
+    for i in 0..picture.values.len() / 4 {
+        let alpha = picture.values[i * 4 + 3]
+        if alpha <= 0.0 { continue }
+        for c in 0..3 {
+            let color = std.f64.clamp(picture.values[i * 4 + c] / alpha, 0.0, 1.0)
+            picture.values[i * 4 + c] = curve(color) * alpha
+        }
+    }
+}
+
+priv fn to_light(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+priv fn from_light(v: f64) -> f64 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 } }
+
+/// The two standard deviations of a blur, in pixels.
+priv fn Step.spread(step: Step, data: [u8], attrs: [XmlAttr]) -> Pt {
+    let given = if find_attr(data, attrs, "stdDeviation") is .Some(raw) { numbers(data, raw) } else { [] }
+    if given.len() == 0 { return if step.has_default_blur(data, attrs) { Pt { x: 2.0 * step.unit.x, y: 2.0 * step.unit.y } } else { Pt { x: 0.0, y: 0.0 } } }
+    let down = if given.len() > 1 { given[1] } else { given[0] }
+    Pt { x: std.f64.max(given[0], 0.0) * step.unit.x, y: std.f64.max(down, 0.0) * step.unit.y }
+}
+
+/// Only a drop shadow is blurred without being asked: it has a distance, which a blur has not.
+priv fn Step.has_default_blur(_step: Step, data: [u8], attrs: [XmlAttr]) -> bool { find_attr(data, attrs, "dx") is .Some(_) }
+
+priv fn Step.shift(step: Step, data: [u8], attrs: [XmlAttr], fallback: f64) -> Pt {
+    Pt { x: number_attr(data, attrs, "dx", fallback) * step.unit.x, y: number_attr(data, attrs, "dy", fallback) * step.unit.y }
+}
+
+priv fn flood(data: [u8], attrs: [XmlAttr]) -> [f64; 4] {
+    let color = rgba_black()
+    if property(data, attrs, "flood-color") is .Some(raw) && parse_color(data, raw) is .Some(found) { color = found }
+    let opacity: f64 = 1.0
+    if property(data, attrs, "flood-opacity") is .Some(raw) { opacity = clamp_f64(parse_f64_span(data, raw, 1.0), 0.0, 1.0) }
+    [color.r.to_f64() / 255.0, color.g.to_f64() / 255.0, color.b.to_f64() / 255.0, color.a.to_f64() / 255.0 * opacity]
+}
+
+/// Move a picture by whole pixels.
+priv fn FilterImage.shifted(picture: FilterImage, by: Pt) -> FilterImage {
+    let out = picture.like()
+    let dx = std.f64.clamp(by.x.round(), -65536.0, 65536.0).to_i64()
+    let dy = std.f64.clamp(by.y.round(), -65536.0, 65536.0).to_i64()
+    let width = picture.width.to_i64()
+    for y in 0..picture.height.to_i64() {
+        for x in 0..width {
+            let from_x = x - dx
+            let from_y = y - dy
+            if from_x < 0 || from_y < 0 || from_x >= width || from_y >= picture.height.to_i64() { continue }
+            let to = ((y * width + x) * 4).to_u64()
+            let from = ((from_y * width + from_x) * 4).to_u64()
+            for c in 0..4 { out.values[to + c] = picture.values[from + c] }
+        }
+    }
+    out
+}
+
+priv fn FilterImage.blurred(picture: FilterImage, spread: Pt) -> FilterImage {
+    let across = picture.blurred_along(spread.x, 1, picture.width)
+    across.blurred_along(spread.y, picture.width, picture.height)
+}
+
+/// Blur along rows or columns: `stride` pixels lie between neighbors, `count` in a line.
+priv fn FilterImage.blurred_along(picture: FilterImage, deviation: f64, stride: u64, count: u64) -> FilterImage {
+    if deviation < 0.05 { return picture.clone() }
+    let reach = std.f64.min((deviation * 3.0).ceil(), count.to_f64()).to_u64()
+    let weights: Vec<f64> = []
+    let total: f64 = 0.0
+    for i in 0..reach + 1 {
+        let at = i.to_f64() / deviation
+        let weight = (-0.5 * at * at).exp()
+        weights.push(weight)
+        total += if i == 0 { weight } else { 2.0 * weight }
+    }
+    let out = picture.like()
+    for i in 0..picture.values.len() / 4 {
+        let place = i / stride % count
+        for c in 0..4 {
+            let sum = picture.values[i * 4 + c] * weights[0]
+            for n in 1..reach + 1 {
+                if place >= n { sum += picture.values[(i - n * stride) * 4 + c] * weights[n] }
+                if place + n < count { sum += picture.values[(i + n * stride) * 4 + c] * weights[n] }
+            }
+            out.values[i * 4 + c] = sum / total
+        }
+    }
+    out
+}
+
+/// The four rows of five numbers a color matrix step multiplies by.
+priv fn color_matrix(data: [u8], attrs: [XmlAttr]) -> Option<Vec<f64>> {
+    let given = if find_attr(data, attrs, "values") is .Some(raw) { numbers(data, raw) } else { [] }
+    if attr_is(data, attrs, "type", "luminanceToAlpha") {
+        let out = Vec.filled<f64>(20, 0.0)
+        out[15] = 0.2125
+        out[16] = 0.7154
+        out[17] = 0.0721
+        return .Some(out)
+    }
+    if attr_is(data, attrs, "type", "saturate") {
+        let s = if given.len() > 0 { given[0] } else { 1.0 }
+        return .Some(mixed_matrix(s, 0.0))
+    }
+    if attr_is(data, attrs, "type", "hueRotate") {
+        let turn = (if given.len() > 0 { given[0] } else { 0.0 }) * 0.017453292519943295
+        return .Some(mixed_matrix(turn.cos(), turn.sin()))
+    }
+    if given.len() == 20 { .Some(given) } else { .None }
+}
+
+/// Colors drawn toward their lightness by `keep` and turned around it by `turn`.
+priv fn mixed_matrix(keep: f64, turn: f64) -> Vec<f64> {
+    let light: [f64; 3] = [0.213, 0.715, 0.072]
+    let turned: [[f64; 3]; 3] = [[-0.213, -0.715, 0.928], [0.143, 0.140, -0.283], [-0.787, 0.715, 0.072]]
+    let out = Vec.filled<f64>(20, 0.0)
+    for row in 0..3 {
+        for column in 0..3 {
+            let own: f64 = if row == column { 1.0 } else { 0.0 }
+            out[row * 5 + column] = light[column] + keep * (own - light[column]) + turn * turned[row][column]
+        }
+    }
+    out[18] = 1.0
+    out
+}
+
+priv fn FilterImage.recolored(picture: FilterImage, matrix: Vec<f64>) -> FilterImage {
+    let out = picture.like()
+    for i in 0..picture.values.len() / 4 {
+        let alpha = picture.values[i * 4 + 3]
+        let before: Vec<f64> = []
+        for c in 0..3 { before.push(if alpha > 0.0 { picture.values[i * 4 + c] / alpha } else { 0.0 }) }
+        before.push(alpha)
+        let after: Vec<f64> = []
+        for row in 0..4 {
+            let sum = matrix[row * 5 + 4]
+            for c in 0..4 { sum += matrix[row * 5 + c] * before[c] }
+            after.push(std.f64.clamp(sum, 0.0, 1.0))
+        }
+        for c in 0..3 { out.values[i * 4 + c] = after[c] * after[3] }
+        out.values[i * 4 + 3] = after[3]
+    }
+    out
+}
+
+/// Lay a picture over another.
+priv fn FilterImage.over(top: FilterImage, below: FilterImage) -> FilterImage {
+    combined(top, below, |a, b, alpha_a, _| a + b * (1.0 - alpha_a))
+}
+
+/// Work out each value of a picture from two others: the values, then their alphas.
+priv fn combined(a: FilterImage, b: FilterImage, work: |f64, f64, f64, f64| -> f64) -> FilterImage {
+    let out = a.like()
+    for i in 0..a.values.len() {
+        let alpha = i / 4 * 4 + 3
+        out.values[i] = work(a.values[i], b.values[i], a.values[alpha], b.values[alpha])
+    }
+    out
+}
+
+priv fn merged(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], at: u64, source: FilterImage, last: FilterImage, results: Vec<FilterResult>,
+) -> FilterImage {
+    let out = source.like()
+    let end = element_end(events, at)
+    for i in at + 1..end {
+        let range = attrs_of(data, events, event_attrs, i, "feMergeNode") ?? continue
+        out = chosen(data, event_attrs[range.from..range.to], "in", source, last, results).over(out)
+    }
+    out
+}
+
+/// Two inputs in the color space a step asks for, combined, and the result back in sRGB.
+priv fn Step.combine(step: Step, move a: FilterImage, move b: FilterImage, work: |f64, f64, f64, f64| -> f64) -> FilterImage {
+    if step.linear {
+        a.convert(to_light)
+        b.convert(to_light)
+    }
+    let out = combined(a, b, work)
+    for value in mut out.values { value = std.f64.clamp(value, 0.0, 1.0) }
+    if step.linear { out.convert(from_light) }
+    out
+}
+
+priv fn composited(data: [u8], attrs: [XmlAttr], step: Step, move a: FilterImage, move b: FilterImage) -> FilterImage {
+    if attr_is(data, attrs, "operator", "in") { return step.combine(a, b, |x, _, _, below| x * below) }
+    if attr_is(data, attrs, "operator", "out") { return step.combine(a, b, |x, _, _, below| x * (1.0 - below)) }
+    if attr_is(data, attrs, "operator", "atop") { return step.combine(a, b, |x, y, above, below| x * below + y * (1.0 - above)) }
+    if attr_is(data, attrs, "operator", "xor") {
+        return step.combine(a, b, |x, y, above, below| x * (1.0 - below) + y * (1.0 - above))
+    }
+    if attr_is(data, attrs, "operator", "arithmetic") {
+        let k1 = number_attr(data, attrs, "k1", 0.0)
+        let k2 = number_attr(data, attrs, "k2", 0.0)
+        let k3 = number_attr(data, attrs, "k3", 0.0)
+        let k4 = number_attr(data, attrs, "k4", 0.0)
+        let out = step.combine(a, b, |x, y, _, _| k1 * x * y + k2 * x + k3 * y + k4)
+        for i in 0..out.values.len() { out.values[i] = std.f64.min(out.values[i], out.values[i / 4 * 4 + 3]) }
+        return out
+    }
+    step.combine(a, b, |x, y, above, _| x + y * (1.0 - above))
+}
+
+priv fn blended(data: [u8], attrs: [XmlAttr], step: Step, move a: FilterImage, move b: FilterImage) -> FilterImage {
+    let mode = property(data, attrs, "mode") ?? span_empty()
+    if span_eq(data, mode, "multiply") {
+        return step.combine(a, b, |x, y, above, below| x * (1.0 - below) + y * (1.0 - above) + x * y)
+    }
+    if span_eq(data, mode, "screen") { return step.combine(a, b, |x, y, _, _| x + y - x * y) }
+    if span_eq(data, mode, "darken") {
+        return step.combine(a, b, |x, y, above, below| std.f64.min(x + y * (1.0 - above), y + x * (1.0 - below)))
+    }
+    if span_eq(data, mode, "lighten") {
+        return step.combine(a, b, |x, y, above, below| std.f64.max(x + y * (1.0 - above), y + x * (1.0 - below)))
+    }
+    step.combine(a, b, |x, y, above, _| x + y * (1.0 - above))
+}

@@ -1,0 +1,394 @@
+namespace nih.notifyd
+
+/// A rectangle of whole pixels; `right` and `bottom` are past its end.
+@derive(Copy, Eq, std.Show)
+pub struct Box {
+    pub left: i64
+    pub top: i64
+    pub right: i64
+    pub bottom: i64
+}
+
+pub const NO_BOX: Box = Box { left: 0, top: 0, right: 0, bottom: 0 }
+
+pub fn Box.is_empty(b: Box) -> bool { b.left >= b.right || b.top >= b.bottom }
+
+pub fn Box.width(b: Box) -> i64 { std.num.max(b.right - b.left, 0) }
+
+pub fn Box.height(b: Box) -> i64 { std.num.max(b.bottom - b.top, 0) }
+
+pub fn Box.intersect(a: Box, b: Box) -> Box {
+    Box {
+        left: std.num.max(a.left, b.left),
+        top: std.num.max(a.top, b.top),
+        right: std.num.min(a.right, b.right),
+        bottom: std.num.min(a.bottom, b.bottom),
+    }
+}
+
+/// The smallest rectangle around both.
+pub fn Box.join(a: Box, b: Box) -> Box {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Box {
+        left: std.num.min(a.left, b.left),
+        top: std.num.min(a.top, b.top),
+        right: std.num.max(a.right, b.right),
+        bottom: std.num.max(a.bottom, b.bottom),
+    }
+}
+
+pub fn Box.grow(b: Box, by: i64) -> Box {
+    Box { left: b.left - by, top: b.top - by, right: b.right + by, bottom: b.bottom + by }
+}
+
+pub fn Box.moved(b: Box, x: i64, y: i64) -> Box {
+    Box { left: b.left + x, top: b.top + y, right: b.right + x, bottom: b.bottom + y }
+}
+
+/// To the nearest whole pixel, halves toward zero.
+pub fn round_pixel(v: f64) -> i64 {
+    if v >= 0.0 { (v - 0.5).ceil().to_i64() } else { 0 - (0.0 - v - 0.5).ceil().to_i64() }
+}
+
+/// The pixels a rectangle of a layout covers.
+pub fn pixel_box(x: f64, y: f64, w: f64, h: f64) -> Box {
+    Box { left: round_pixel(x), top: round_pixel(y), right: round_pixel(x + w), bottom: round_pixel(y + h) }
+}
+
+/// Premultiplied pixels as the X server takes them: alpha in the top byte, blue in the lowest. Drawing stays inside `clip`.
+pub struct Canvas {
+    pub width: i64
+    pub height: i64
+    pub clip: Box
+    pub pixels: Vec<u32>
+    shadows: Vec<ShadowTile>
+}
+
+/// Largest number of blurred shapes kept between frames: two for each toast on screen.
+priv const SHADOW_TILES: u64 = 8
+
+pub fn Canvas.new(width: i64, height: i64) -> Canvas {
+    let size = (width * height).to_u64()
+    let pixels: Vec<u32> = Vec.with_capacity(size)
+    for _ in 0..size { pixels.push(0) }
+    Canvas { width, height, clip: Box { left: 0, top: 0, right: width, bottom: height }, pixels, shadows: [] }
+}
+
+/// Restrict drawing to a part of the canvas, and make that part transparent.
+pub fn Canvas.begin(mut canvas: Canvas, clip: Box) {
+    canvas.clip = clip.intersect(Box { left: 0, top: 0, right: canvas.width, bottom: canvas.height })
+    for y in canvas.clip.top..canvas.clip.bottom {
+        let from = (y * canvas.width + canvas.clip.left).to_u64()
+        let to = from + canvas.clip.width().to_u64()
+        for i in from..to { canvas.pixels[i] = 0 }
+    }
+}
+
+/// A color ready for blending: its channels in pairs, and alpha from 0 to 1.
+@derive(Copy)
+pub struct Ink {
+    low: u64
+    high: u64
+    pub alpha: f64
+}
+
+pub fn ink(color: Rgba, opacity: f64) -> Ink {
+    Ink {
+        low: color.b.to_u64() | (color.g.to_u64() << 32),
+        high: color.r.to_u64() | (255 << 32),
+        alpha: color.a.to_f64() / 255.0 * opacity,
+    }
+}
+
+/// Alpha from 0 to 1 as the 16-bit fraction `blend` takes.
+priv fn fraction(alpha: f64) -> u32 { (alpha * 65536.0 + 0.5).to_u32() }
+
+priv const HALVES: u64 = 0x0000800000008000
+
+/// Lay a color over a pixel; `alpha` is in 65536ths, so that no product overflows.
+@overflow(wrap)
+priv fn blend(mut pixel: u32, color: Ink, alpha: u32) {
+    let keep = (65536 - alpha).to_u64()
+    let below = pixel.to_u64()
+    let low = (below & 0xff) | ((below & 0xff00) << 24)
+    let high = ((below >> 16) & 0xff) | ((below >> 24) << 32)
+    let mixed_low = (color.low * alpha.to_u64() + low * keep + HALVES) >> 16
+    let mixed_high = (color.high * alpha.to_u64() + high * keep + HALVES) >> 16
+    let bg = (mixed_low & 0xff) | ((mixed_low >> 24) & 0xff00)
+    let ra = (mixed_high & 0xff) | ((mixed_high >> 24) & 0xff00)
+    pixel = (bg | (ra << 16)).to_u32()
+}
+
+/// Distance from a pixel to the edge of a rounded rectangle, negative inside; `dx` and `dy` are from its nearest corner.
+priv fn edge_distance(dx: f64, dy: f64, radius: f64) -> f64 {
+    let x = dx + radius
+    let y = dy + radius
+    if radius == 0.0 { return std.f64.max(x, y) }
+    if x <= 0.0 || y <= 0.0 { return std.f64.max(x, y) - radius }
+    (x * x + y * y).sqrt() - radius
+}
+
+/// From a pixel's center to the nearer of two edges, negative between them.
+priv fn beyond(at: i64, low: i64, high: i64) -> f64 {
+    let center = at.to_f64() + 0.5
+    std.f64.max(low.to_f64() - center, center - high.to_f64())
+}
+
+priv fn saturate(v: f64) -> f64 { std.f64.clamp(v, 0.0, 1.0) }
+
+pub fn Canvas.fill(mut canvas: Canvas, area: Box, radius: f64, color: Ink) {
+    let shown = area.intersect(canvas.clip)
+    if shown.is_empty() || color.alpha <= 0.0 { return }
+    let round = std.f64.min(radius, std.num.min(area.width(), area.height()).to_f64() / 2.0)
+    let solid = fraction(color.alpha)
+    let corner = round.ceil().to_i64()
+    for y in shown.top..shown.bottom {
+        let dy = beyond(y, area.top, area.bottom)
+        let straight = y >= area.top + corner && y < area.bottom - corner
+        let i = (y * canvas.width + shown.left).to_u64()
+        for x in shown.left..shown.right {
+            let alpha = solid
+            if !straight && (x < area.left + corner || x >= area.right - corner) {
+                let distance = edge_distance(beyond(x, area.left, area.right), dy, round)
+                alpha = fraction(color.alpha * saturate(0.5 - distance))
+            }
+            if alpha > 0 { blend(mut canvas.pixels[i], color, alpha) }
+            i += 1
+        }
+    }
+}
+
+/// Draw a border `width` pixels wide just inside a rounded rectangle.
+pub fn Canvas.outline(mut canvas: Canvas, area: Box, radius: f64, width: i64, color: Ink) {
+    let shown = area.intersect(canvas.clip)
+    if shown.is_empty() || color.alpha <= 0.0 { return }
+    let round = std.f64.min(radius, std.num.min(area.width(), area.height()).to_f64() / 2.0)
+    let corner = std.num.max(round.ceil().to_i64(), width)
+    let thick = width.to_f64()
+    for y in shown.top..shown.bottom {
+        let dy = beyond(y, area.top, area.bottom)
+        let sides_only = y >= area.top + corner && y < area.bottom - corner
+        let within = y >= area.top + width && y < area.bottom - width
+        let empty_from = area.left + if sides_only { width } else { corner }
+        let empty_to = area.right - if sides_only { width } else { corner }
+        let x = shown.left
+        while x < shown.right {
+            if within && x >= empty_from && x < empty_to { x = empty_to }
+            if x >= shown.right { break }
+            let dx = beyond(x, area.left, area.right)
+            let distance = edge_distance(dx, dy, round)
+            let rounded = dx + round > 0.0 && dy + round > 0.0
+            let inner = if rounded { distance + thick } else { std.f64.max(dx, dy) + thick }
+            let coverage = saturate(0.5 + inner) * saturate(0.5 - distance)
+            let i = (y * canvas.width + x).to_u64()
+            blend(mut canvas.pixels[i], color, fraction(color.alpha * coverage))
+            x += 1
+        }
+    }
+}
+
+/// One corner of a blurred rounded rectangle: the other three mirror it.
+priv struct ShadowTile {
+    width: i64
+    height: i64
+    radius: f64
+    sigma: f64
+    /// How far the blur reaches past the shape.
+    reach: i64
+    /// Columns and rows of `alpha`, from the outer edge to the center. All columns past the last are like it.
+    columns: i64
+    rows: i64
+    /// In 65536ths.
+    alpha: Vec<u32>
+}
+
+/// The error function, nearly, for this blur: https://raphlinus.github.io/graphics/2020/04/21/blurred-rounded-rects.html
+priv fn erf7(input: f64) -> f64 {
+    let x = std.f64.clamp(input, -10.0, 10.0) * 1.1283791670955126
+    let xx = x * x
+    let y = x + (0.24295 + (0.03395 + 0.0104 * xx) * xx) * (x * xx)
+    y / (1.0 + y * y).sqrt()
+}
+
+priv fn ShadowTile.new(width: i64, height: i64, radius: f64, sigma: f64) -> ShadowTile {
+    let s = sigma * 1.4142135623730951
+    let inverse = 1.0 / s
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let least = std.f64.min(w, h)
+    let r0 = std.f64.min((radius * radius + 1.3225 * s * s).sqrt(), least / 2.0)
+    let r1 = std.f64.min((radius * radius + 4.0 * s * s).sqrt(), least / 2.0)
+    let across = 0.5 * inverse * w
+    let down = 0.5 * inverse * h
+    let delta = 1.25 * s * ((0.0 - across * across).exp() - (0.0 - down * down).exp())
+    let half_w = 0.5 * (w + std.f64.min(delta, 0.0))
+    let half_h = 0.5 * (h - std.f64.max(delta, 0.0))
+    let exponent = 2.0 * r1 / r0
+    let scale = 0.5 * erf7(inverse * 0.5 * (std.f64.max(half_w, half_h) * 2.0 - 0.5 * radius))
+    let reach = (sigma * 3.0).ceil().to_i64()
+    let step = std.num.max((sigma / 3.0).to_i64(), 1)
+    let level = (half_h + w / 2.0 - half_w).ceil().to_i64() + 3 * step + 1
+    let columns = reach + std.num.min((width + 1) / 2, level)
+    let rows = reach + (height + 1) / 2
+    let grid_columns = columns / step + 2
+    let grid: Vec<f64> = []
+    for grid_row in 0..rows / step + 2 {
+        let py = h / 2.0 + reach.to_f64() - (grid_row * step).to_f64() - 0.5 - (half_h - r1)
+        for grid_column in 0..grid_columns {
+            let px = w / 2.0 + reach.to_f64() - (grid_column * step).to_f64() - 0.5 - (half_w - r1)
+            let x = std.f64.max(px, 0.0)
+            let y = std.f64.max(py, 0.0)
+            let outside = if x > 0.0 && y > 0.0 {
+                std.f64.pow(std.f64.pow(x, exponent) + std.f64.pow(y, exponent), 1.0 / exponent)
+            } else {
+                x + y
+            }
+            let d = outside + std.f64.min(std.f64.max(px, py), 0.0) - r1
+            grid.push(saturate(scale * (erf7(inverse * (least + d)) - erf7(inverse * d))) * 65536.0)
+        }
+    }
+    let alpha: Vec<u32> = Vec.with_capacity((columns * rows).to_u64())
+    for row in 0..rows {
+        let above = (row / step * grid_columns).to_u64()
+        let down = (row % step).to_f64() / step.to_f64()
+        for cell in 0..grid_columns - 1 {
+            let at = above + cell.to_u64()
+            let next = at + grid_columns.to_u64()
+            let from = std.f64.lerp(grid[at], grid[next], down)
+            let to = std.f64.lerp(grid[at + 1], grid[next + 1], down)
+            for part in 0..std.num.min(step, columns - cell * step) {
+                alpha.push((from + (to - from) * part.to_f64() / step.to_f64()).to_u32())
+            }
+        }
+    }
+    ShadowTile { width, height, radius, sigma, reach, columns, rows, alpha }
+}
+
+priv fn Canvas.shadow_tile(mut canvas: Canvas, width: i64, height: i64, radius: f64, sigma: f64) -> u64 {
+    for i in 0..canvas.shadows.len() {
+        let tile = canvas.shadows[i]
+        if tile.width == width && tile.height == height && tile.radius == radius && tile.sigma == sigma { return i }
+    }
+    if canvas.shadows.len() >= SHADOW_TILES { canvas.shadows = [] }
+    canvas.shadows.push(ShadowTile.new(width, height, radius, sigma))
+    canvas.shadows.len() - 1
+}
+
+/// Lay one color over a stretch of pixels, as strongly as `levels` say; the last level first when `mirrored`.
+@overflow(wrap)
+priv fn lay_levels(mut pixels: [u32], levels: [u32], mirrored: bool, color: Ink, strength: u64) {
+    let count = std.num.min(pixels.len(), levels.len())
+    for i in 0..count {
+        let level = levels[if mirrored { count - 1 - i } else { i }].to_u64()
+        blend(mut pixels[i], color, ((level * strength + 32768) >> 16).to_u32())
+    }
+}
+
+/// Draw a blurred rounded rectangle, leaving out `hidden`: what an opaque box will cover.
+pub fn Canvas.shadow(mut canvas: Canvas, area: Box, radius: f64, sigma: f64, color: Ink, hidden: Box) {
+    if area.is_empty() || color.alpha <= 0.0 { return }
+    let index = canvas.shadow_tile(area.width(), area.height(), radius, sigma)
+    let reach = canvas.shadows[index].reach
+    let columns = canvas.shadows[index].columns
+    let rows = canvas.shadows[index].rows
+    let outer = area.grow(reach)
+    let shown = outer.intersect(canvas.clip)
+    let strength = fraction(color.alpha).to_u64()
+    let level_from = outer.left + columns - 1
+    let level_to = outer.right - columns + 1
+    for y in shown.top..shown.bottom {
+        let row = std.num.min(y - outer.top, outer.bottom - 1 - y)
+        if row >= rows { continue }
+        let covered = !hidden.is_empty() && y >= hidden.top && y < hidden.bottom
+        let parts: [Box; 2] = if covered {
+            [Box { right: std.num.min(shown.right, hidden.left), ..shown }, Box { left: std.num.max(shown.left, hidden.right), ..shown }]
+        } else {
+            [shown, NO_BOX]
+        }
+        let levels = (row * columns).to_u64()
+        let start = (y * canvas.width).to_u64()
+        for part in parts {
+            let left_end = std.num.min(part.right, level_from)
+            if part.left < left_end {
+                let from = levels + (part.left - outer.left).to_u64()
+                lay_levels(
+                    mut canvas.pixels.slice_mut(start + part.left.to_u64(), start + left_end.to_u64()),
+                    canvas.shadows[index].alpha.view_of()[from..from + (left_end - part.left).to_u64()], false, color, strength,
+                )
+            }
+            let right_start = std.num.max(part.left, level_to)
+            if right_start < part.right {
+                let from = levels + (outer.right - part.right).to_u64()
+                lay_levels(
+                    mut canvas.pixels.slice_mut(start + right_start.to_u64(), start + part.right.to_u64()),
+                    canvas.shadows[index].alpha.view_of()[from..from + (part.right - right_start).to_u64()], true, color, strength,
+                )
+            }
+            let level_start = std.num.max(part.left, level_from)
+            let level_end = std.num.min(part.right, level_to)
+            if level_start < level_end {
+                let level = canvas.shadows[index].alpha[levels + columns.to_u64() - 1].to_u64()
+                let alpha = ((level * strength + 32768) >> 16).to_u32()
+                for i in start + level_start.to_u64()..start + level_end.to_u64() { blend(mut canvas.pixels[i], color, alpha) }
+            }
+        }
+    }
+}
+
+/// How strongly each coverage value inks a pixel: light text on dark looks thinner than dark on light, so it depends on the color.
+pub fn coverage_table(color: Rgba) -> Vec<u32> {
+    let brightness = (color.r.to_f64() * 0.30 + color.g.to_f64() * 0.59 + color.b.to_f64() * 0.11) / 255.0
+    let contrast = saturate(4.0 * (0.75 - brightness))
+    let n13 = 65536.0 / (255.0 * 255.0)
+    let n24 = 256.0 / 255.0
+    let slope = 0.1469 * n13 * brightness - 0.8911 * n24
+    let base = 1.4644 * n13 * brightness - 0.3234 * n24
+    let table: Vec<u32> = []
+    for level in 0..256 {
+        let coverage = level.to_f64() / 255.0
+        let raised = coverage * (contrast + 1.0) / (coverage * contrast + 1.0)
+        let corrected = raised + raised * (1.0 - raised) * (slope * raised + base)
+        table.push(fraction(saturate(corrected)))
+    }
+    table
+}
+
+/// For pictures that are not text: coverage as it is.
+pub const PLAIN: Vec<u32> = []
+
+/// Draw a glyph's picture with its top left corner at `x`, `y`.
+pub fn Canvas.glyph(mut canvas: Canvas, image: GlyphImage, x: i64, y: i64, color: Ink, table: Vec<u32>) {
+    let width = image.width.to_i64()
+    let area = Box { left: x, top: y, right: x + width, bottom: y + image.height.to_i64() }
+    let shown = area.intersect(canvas.clip)
+    if shown.is_empty() { return }
+    let strength = fraction(color.alpha).to_u64()
+    for py in shown.top..shown.bottom {
+        for px in shown.left..shown.right {
+            let at = ((py - y) * width + px - x).to_u64()
+            let i = (py * canvas.width + px).to_u64()
+            if image.color {
+                blend_picture(mut canvas.pixels[i], image.data, at * 4, strength)
+                continue
+            }
+            let level = image.data[at].to_u64()
+            let alpha = if table.len() == 0 { (level * 65536 + 127) / 255 } else { table[level].to_u64() }
+            if alpha > 0 { blend(mut canvas.pixels[i], color, ((alpha * strength + 32768) >> 16).to_u32()) }
+        }
+    }
+}
+
+/// Lay the premultiplied BGRA pixel at byte `from` of `source` over a pixel.
+priv fn blend_picture(mut pixel: u32, source: Vec<u8>, from: u64, strength: u64) {
+    let keep = 65536 - source[from + 3].to_u64() * strength / 255
+    let out: u64 = 0
+    let shift: u64 = 0
+    for c in 0..4 {
+        let below = (pixel.to_u64() >> shift) & 0xff
+        let mixed = source[from + c].to_u64() * strength + below * keep + 32768
+        out |= std.num.min(mixed >> 16, 255) << shift
+        shift += 8
+    }
+    pixel = out.to_u32()
+}

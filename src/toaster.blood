@@ -1,0 +1,496 @@
+namespace nih.notifyd
+
+/// How long a toast takes to move to its place, in nanoseconds.
+priv const ANIMATION: u64 = 500000000
+priv const SECOND: u64 = 1000000000
+/// How long the loading icon takes to turn once.
+priv const SPIN: u64 = 1000000000
+/// Room for the shadow between the stack and the window's edges. Placing the window accounts for it.
+pub const EDGE_MARGIN: f64 = 16.0
+/// Room past the far end of the stack, where the shadow falls.
+priv const FAR_MARGIN: f64 = 28.0
+/// How far a toast must be dragged before releasing it dismisses it.
+priv const SWIPE_THRESHOLD: f64 = 40.0
+/// Pointer travel before a press turns into a swipe and its direction is locked.
+priv const SWIPE_SLOP: f64 = 4.0
+
+/// The window is as large as the stack can get, so it never moves or resizes. Only the part showing toasts takes pointer input.
+pub const WINDOW_WIDTH: f64 = WIDTH + 2.0 * EDGE_MARGIN
+pub const WINDOW_HEIGHT: f64 = EDGE_MARGIN + 3.0 * MAX_TOAST_HEIGHT + 2.0 * GAP + FAR_MARGIN
+
+/// Directions a toast leaves in: toward one of the two screen edges of the stack's corner.
+@derive(Copy, Eq, std.Show)
+priv enum Exit {
+    /// The top or bottom edge the stack is anchored to.
+    Edge
+    /// The left or right edge next to the stack.
+    Side
+}
+
+/// A toast being dragged. Positive `dx` is toward the side edge and negative `dy` toward the anchored one.
+@derive(Copy)
+priv struct Swipe {
+    id: u32
+    start_x: f64
+    start_y: f64
+    /// Locked once the pointer has moved past `SWIPE_SLOP`.
+    horizontal: Option<bool>
+    dx: f64
+    dy: f64
+}
+
+/// The direction a swipe dismisses in, once dragged far enough.
+priv fn Swipe.exit(swipe: Swipe) -> Option<Exit> {
+    if swipe.dx >= SWIPE_THRESHOLD { return .Some(.Side) }
+    if swipe.dy <= 0.0 - SWIPE_THRESHOLD { .Some(.Edge) } else { .None }
+}
+
+pub struct Toast {
+    id: u32
+    content: Content
+    stack_tag: Option<StackTag>
+    default_action: bool
+    /// Transient notifications expire even while the user is away, as in dunst.
+    expires_while_away: bool
+    timeout: Delay
+    from: Geo
+    to: Geo
+    started: u64
+    closing: bool
+    /// Time left before it expires, while the countdown is held.
+    remaining: Delay
+    /// Set while the countdown is running.
+    deadline: Option<u64>
+    /// Kept past its time because the user is away.
+    waits_for_user: bool
+}
+
+priv fn Toast.is_animating(toast: Toast, now: u64) -> bool { toast.from != toast.to && now < toast.started + ANIMATION }
+
+/// Whether its loading icon is seen turning; it rests while the user is away.
+priv fn Toast.is_spinning(toast: Toast) -> bool {
+    toast.content.is_loading() && !toast.closing && !toast.waits_for_user && toast.to.opacity * toast.to.content_opacity > 0.0
+}
+
+pub fn Toast.current(toast: Toast, now: u64) -> Geo {
+    let passed = now.saturating_sub(toast.started).to_f64() / ANIMATION.to_f64()
+    toast.from.lerp(toast.to, ease(passed))
+}
+
+priv fn Toast.animate(mut toast: Toast, from: Geo, to: Geo, now: u64) {
+    toast.from = from
+    toast.to = to
+    toast.started = now
+}
+
+/// What happened to a toast on screen.
+@derive(Eq, std.Show)
+pub enum ToastEvent {
+    Closed { id: u32, reason: CloseReason }
+    ActionInvoked { id: u32, key: str }
+    LinkOpened { url: str }
+}
+
+/// A part of one toast.
+@derive(Copy, Eq, std.Show)
+priv struct Target {
+    id: u32
+    part: Part
+}
+
+@derive(Copy)
+priv struct Spot {
+    x: f64
+    y: f64
+}
+
+/// The stack of toasts: where each one is, and until when. Times are in nanoseconds of one clock.
+pub struct Toaster {
+    /// Newest first.
+    toasts: Vec<Toast>
+    corner: Corner
+    /// Pixels to a unit of the layout.
+    scale: f64
+    expanded: bool
+    pointer: Option<Spot>
+    hovered: Option<Target>
+    /// What the button of the pointer went down on.
+    pressed: Option<Target>
+    swipe: Option<Swipe>
+    /// Something changed since the last frame.
+    changed: bool
+    /// What the last frame drew, in pixels.
+    drawn: Box
+    /// Closures and invoked actions, for the daemon to report to the notification's sender.
+    pub events: Vec<ToastEvent>
+}
+
+pub fn Toaster.new(corner: Corner, scale: f64) -> Toaster {
+    Toaster {
+        toasts: [], corner, scale, expanded: false, pointer: .None, hovered: .None, pressed: .None, swipe: .None,
+        changed: false, drawn: NO_BOX, events: [],
+    }
+}
+
+/// Whether the pointer is on something that can be clicked; nothing while it is elsewhere on the screen.
+pub fn Toaster.on_control(toaster: Toaster) -> Option<bool> {
+    let _ = toaster.pointer?
+    .Some(toaster.hovered is .Some(_))
+}
+
+pub fn Toaster.is_empty(toaster: Toaster) -> bool { toaster.toasts.len() == 0 }
+
+priv fn Toaster.position(toaster: Toaster, id: u32) -> Option<u64> {
+    for i in 0..toaster.toasts.len() {
+        if toaster.toasts[i].id == id && !toaster.toasts[i].closing { return .Some(i) }
+    }
+    .None
+}
+
+/// The newest toast that is not on its way out.
+pub fn Toaster.front(toaster: Toaster) -> Option<u32> {
+    for toast in toaster.toasts {
+        if !toast.closing { return .Some(toast.id) }
+    }
+    .None
+}
+
+pub fn Toaster.open_ids(toaster: Toaster) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for toast in toaster.toasts {
+        if !toast.closing { out.push(toast.id) }
+    }
+    out
+}
+
+/// The toast a notification replaces: the one with its id, or else with its stack tag.
+priv fn Toaster.replaced(toaster: Toaster, n: Notification) -> Option<u64> {
+    if toaster.position(n.id) is .Some(i) { return .Some(i) }
+    if n.stack_tag is .None { return .None }
+    for i in 0..toaster.toasts.len() {
+        if !toaster.toasts[i].closing && toaster.toasts[i].stack_tag == n.stack_tag { return .Some(i) }
+    }
+    .None
+}
+
+/// Show a notification, or update the toast already showing it.
+pub fn Toaster.add(mut toaster: Toaster, n: Notification, move content: Content, now: u64) {
+    let height = content.height
+    if toaster.replaced(n) is .Some(i) {
+        let old = toaster.toasts[i].id
+        if old != n.id {
+            toaster.events.push(.Closed { id: old, reason: .Expired })
+            if toaster.swipe is .Some(swipe) && swipe.id == old { toaster.swipe = .Some(Swipe { id: n.id, ..swipe }) }
+        }
+        toaster.toasts[i].id = n.id
+        toaster.toasts[i].content = content
+        toaster.toasts[i].stack_tag = n.stack_tag.clone()
+        toaster.toasts[i].default_action = n.default_action
+        toaster.toasts[i].expires_while_away = n.transient
+        toaster.toasts[i].timeout = n.timeout
+        toaster.toasts[i].remaining = n.timeout
+        toaster.toasts[i].deadline = .None
+        toaster.toasts[i].waits_for_user = false
+    } else {
+        let entering = Geo { x: 0.0, y: 0.0 - height, w: WIDTH, h: height, opacity: 0.0, content_opacity: 1.0 }
+        toaster.toasts.insert(0, Toast {
+            id: n.id,
+            content,
+            stack_tag: n.stack_tag.clone(),
+            default_action: n.default_action,
+            expires_while_away: n.transient,
+            timeout: n.timeout,
+            from: entering,
+            to: entering,
+            started: now,
+            closing: false,
+            remaining: n.timeout,
+            deadline: .None,
+            waits_for_user: false,
+        }) catch { std.NotFound { .. } => return }
+    }
+    toaster.relayout(now)
+    if !toaster.expanded { toaster.start_countdown(n.id, now) }
+}
+
+/// Take a toast off the screen. Without a reason, nothing is reported.
+pub fn Toaster.dismiss(mut toaster: Toaster, id: u32, reason: Option<CloseReason>, now: u64) {
+    toaster.leave(id, .Edge, 0.0, 0.0, reason, now)
+}
+
+/// Animate a toast out, starting `dx` and `dy` away from where it rests.
+priv fn Toaster.leave(
+    mut toaster: Toaster, id: u32, exit: Exit, dx: f64, dy: f64, reason: Option<CloseReason>, now: u64,
+) {
+    let i = toaster.position(id) ?? return
+    let current = toaster.toasts[i].current(now)
+    let from = Geo { x: current.x + dx, y: current.y + dy, ..current }
+    let to = Geo { opacity: 0.0, content_opacity: 0.0, ..from }
+    match exit {
+        .Edge => { to.y = from.y - from.h * 0.5 }
+        .Side => { to.x = from.x + from.w * 0.5 }
+    }
+    toaster.toasts[i].closing = true
+    toaster.toasts[i].deadline = .None
+    toaster.toasts[i].remaining = .Never
+    toaster.toasts[i].waits_for_user = false
+    toaster.toasts[i].animate(from, to, now)
+    if reason is .Some(why) { toaster.events.push(.Closed { id, reason: why }) }
+    toaster.relayout(now)
+}
+
+/// Report an action of a toast as invoked, and dismiss the toast.
+pub fn Toaster.invoke(mut toaster: Toaster, id: u32, key: str, now: u64) {
+    if toaster.position(id) is .None { return }
+    toaster.events.push(.ActionInvoked { id, key: key.clone() })
+    toaster.dismiss(id, .Some(.Dismissed), now)
+}
+
+/// Recompute where every toast that is not on its way out should be.
+priv fn Toaster.relayout(mut toaster: Toaster, now: u64) {
+    let heights: Vec<f64> = []
+    for toast in toaster.toasts {
+        if !toast.closing { heights.push(toast.content.height) }
+    }
+    let targets = layout(heights, toaster.expanded)
+    let next: u64 = 0
+    for toast in mut toaster.toasts {
+        if toast.closing { continue }
+        let to = targets[next]
+        next += 1
+        if toast.to != to { toast.animate(toast.current(now), to, now) }
+    }
+    toaster.changed = true
+}
+
+priv fn Toaster.start_countdown(mut toaster: Toaster, id: u32, now: u64) {
+    let i = toaster.position(id) ?? return
+    if toaster.toasts[i].remaining is .After(ns) { toaster.toasts[i].deadline = .Some(now + ns) }
+}
+
+/// Whether a toast is past its time, so that it matters if the user is away.
+pub fn Toaster.is_due(toaster: Toaster, now: u64) -> bool {
+    for toast in toaster.toasts {
+        if toast.deadline is .Some(deadline) && deadline <= now { return true }
+    }
+    false
+}
+
+/// Dismiss the toasts past their time. While the user is away they stay, and get their whole time again afterwards.
+pub fn Toaster.expire(mut toaster: Toaster, away: bool, now: u64) {
+    let due: Vec<u32> = []
+    let back: Vec<u32> = []
+    let expanded = toaster.expanded
+    for toast in mut toaster.toasts {
+        let deadline = toast.deadline ?? continue
+        if deadline > now { continue }
+        if away && !toast.expires_while_away {
+            toast.remaining = toast.timeout
+            toast.waits_for_user = true
+            toast.deadline = .Some(now + SECOND)
+        } else if toast.waits_for_user {
+            toast.waits_for_user = false
+            toast.deadline = .None
+            if !expanded { back.push(toast.id) }
+        } else {
+            due.push(toast.id)
+        }
+    }
+    for id in back { toaster.start_countdown(id, now) }
+    for id in due { toaster.dismiss(id, .Some(.Expired), now) }
+}
+
+/// Hovering the stack spreads it out and holds every countdown; leaving starts them again.
+priv fn Toaster.set_expanded(mut toaster: Toaster, expanded: bool, now: u64) {
+    if toaster.expanded == expanded || (!expanded && toaster.swipe is .Some(_)) { return }
+    toaster.expanded = expanded
+    toaster.relayout(now)
+    for id in toaster.open_ids() {
+        let i = toaster.position(id) ?? continue
+        if toaster.toasts[i].waits_for_user { continue }
+        if !expanded {
+            toaster.start_countdown(id, now)
+        } else if toaster.toasts[i].deadline is .Some(deadline) {
+            toaster.toasts[i].remaining = .After { ns: deadline.saturating_sub(now) }
+            toaster.toasts[i].deadline = .None
+        }
+    }
+}
+
+/// When something is due next: a frame of an animation, or the end of a countdown.
+pub fn Toaster.next_deadline(toaster: Toaster) -> Option<u64> {
+    let next: Option<u64> = .None
+    for toast in toaster.toasts {
+        if toast.deadline is .Some(deadline) { next = .Some(std.num.min(next ?? deadline, deadline)) }
+    }
+    next
+}
+
+/// Whether the picture differs from the last frame, or will by the next.
+pub fn Toaster.needs_frame(toaster: Toaster) -> bool {
+    if toaster.changed { return true }
+    for toast in toaster.toasts {
+        if toast.is_spinning() { return true }
+    }
+    false
+}
+
+priv fn Toaster.is_animating(toaster: Toaster, now: u64) -> bool {
+    for toast in toaster.toasts {
+        if toast.is_animating(now) { return true }
+    }
+    false
+}
+
+/// Where the resting stack is in the window: what counts as hovering it, and the only part that takes input.
+pub fn Toaster.stack_area(toaster: Toaster) -> Geo {
+    let height = 0.0
+    for toast in toaster.toasts {
+        if !toast.closing && toast.to.opacity > 0.0 { height = std.f64.max(height, toast.to.bottom()) }
+    }
+    let top = if toaster.corner.is_bottom() { WINDOW_HEIGHT - EDGE_MARGIN - height } else { EDGE_MARGIN }
+    Geo { x: EDGE_MARGIN, y: top, w: WIDTH, h: height, opacity: 1.0, content_opacity: 1.0 }
+}
+
+/// A place in the layout, which is relative to the stack's corner, as one in the window.
+pub fn Toaster.placed(toaster: Toaster, geo: Geo) -> Geo {
+    let x = if toaster.corner.is_left() { WIDTH - geo.x - geo.w } else { geo.x }
+    let y = if toaster.corner.is_bottom() { WINDOW_HEIGHT - 2.0 * EDGE_MARGIN - geo.y - geo.h } else { geo.y }
+    Geo { x: x + EDGE_MARGIN, y: y + EDGE_MARGIN, ..geo }
+}
+
+/// Draw what changed since the last frame. Returns the part of the canvas that is new.
+pub fn Toaster.draw(mut toaster: Toaster, mut painter: Painter, mut fonts: Fonts, now: u64) -> Box
+    needs { FontLibraries, std.Unsafe }
+{
+    toaster.toasts.retain { toast => !toast.closing || toast.is_animating(now) }
+    let only_spins = !toaster.changed
+    toaster.changed = toaster.is_animating(now)
+    painter.turn = (now % SPIN).to_f64() * 360.0 / SPIN.to_f64()
+    toaster.hovered = if toaster.pointer is .Some(spot) { toaster.target_at(spot.x, spot.y, now) } else { .None }
+    let places: Vec<Geo> = []
+    let extent = NO_BOX
+    let spinners = NO_BOX
+    for toast in toaster.toasts {
+        let geo = toast.current(now)
+        if toaster.swipe is .Some(swipe) && swipe.id == toast.id {
+            geo.x += swipe.dx
+            geo.y += swipe.dy
+        }
+        let place = toaster.placed(geo)
+        places.push(place)
+        if place.opacity > 0.0 { extent = extent.join(painter.extent(place)) }
+        if toast.is_spinning() { spinners = spinners.join(painter.icon_place(toast.content, place)) }
+    }
+    painter.canvas.begin(if only_spins { spinners } else { extent.join(toaster.drawn) })
+    toaster.drawn = extent
+    let i = toaster.toasts.len()
+    while i > 0 {
+        i -= 1
+        let part: Option<Part> = .None
+        if toaster.hovered is .Some(target) && target.id == toaster.toasts[i].id { part = .Some(target.part) }
+        painter.toast(toaster.toasts[i].content, places[i], part, mut fonts)
+    }
+    painter.canvas.clip
+}
+
+priv fn Geo.holds(geo: Geo, x: f64, y: f64) -> bool { x >= geo.x && x < geo.x + geo.w && y >= geo.y && y < geo.y + geo.h }
+
+/// The pointer moved to `x`, `y` of the window.
+pub fn Toaster.pointer_moved(mut toaster: Toaster, x: f64, y: f64, now: u64) {
+    if toaster.swipe is .Some(swipe) {
+        let dx = (x - swipe.start_x) * if toaster.corner.is_left() { -1.0 } else { 1.0 }
+        let dy = (y - swipe.start_y) * if toaster.corner.is_bottom() { -1.0 } else { 1.0 }
+        let horizontal = swipe.horizontal
+        if horizontal is .None && std.f64.max(dx.abs(), dy.abs()) > SWIPE_SLOP { horizontal = .Some(dx.abs() > dy.abs()) }
+        let moved = match horizontal {
+            .Some(true) => Swipe { horizontal, dx: std.f64.max(dx, 0.0), dy: 0.0, ..swipe },
+            .Some(false) => Swipe { horizontal, dx: 0.0, dy: std.f64.min(dy, 0.0), ..swipe },
+            .None => swipe,
+        }
+        toaster.swipe = .Some(moved)
+        toaster.changed = true
+    }
+    toaster.set_expanded(toaster.stack_area().holds(x, y), now)
+    toaster.pointer = .Some(Spot { x, y })
+    if toaster.target_at(x, y, now) != toaster.hovered { toaster.changed = true }
+}
+
+pub fn Toaster.pointer_left(mut toaster: Toaster, now: u64) {
+    toaster.pointer = .None
+    if toaster.hovered is .Some(_) { toaster.changed = true }
+    toaster.set_expanded(false, now)
+}
+
+/// The part of a toast that is under a point and reacts to it.
+priv fn Toaster.target_at(toaster: Toaster, x: f64, y: f64, now: u64) -> Option<Target> {
+    let i = toaster.toast_at(x, y, now) ?? return .None
+    let s = toaster.scale
+    let geo = toaster.placed(toaster.toasts[i].current(now))
+    let border = std.num.max(round_pixel(s), 1)
+    let across = (x * s).floor().to_i64() - round_pixel(geo.x * s) - border
+    let down = (y * s).floor().to_i64() - round_pixel(geo.y * s) - border
+    let part = toaster.toasts[i].content.part_at(across, down, s) ?? return .None
+    .Some(Target { id: toaster.toasts[i].id, part })
+}
+
+/// The toast under a point: the topmost one that shows its content.
+priv fn Toaster.toast_at(toaster: Toaster, x: f64, y: f64, now: u64) -> Option<u64> {
+    for i in 0..toaster.toasts.len() {
+        let toast = toaster.toasts[i]
+        let geo = toast.current(now)
+        if !toast.closing && geo.content_opacity > 0.5 && geo.opacity > 0.0 && toaster.placed(geo).holds(x, y) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Toaster.pointer_pressed(mut toaster: Toaster, x: f64, y: f64, now: u64) {
+    let i = toaster.toast_at(x, y, now) ?? return
+    let id = toaster.toasts[i].id
+    toaster.pressed = toaster.target_at(x, y, now)
+    if toaster.pressed is .Some(target) && !(target.part is .Link { .. }) { return }
+    toaster.swipe =.Some(Swipe { id, start_x: x, start_y: y, horizontal: .None, dx: 0.0, dy: 0.0 })
+}
+
+/// Do what clicking a part of a toast does.
+priv fn Toaster.click(mut toaster: Toaster, target: Target, now: u64) {
+    let i = toaster.position(target.id) ?? return
+    match target.part {
+        .Close => toaster.dismiss(target.id, .Some(.Dismissed), now),
+        .Action { index } => {
+            let key = toaster.toasts[i].content.key(index)
+            toaster.invoke(target.id, key, now)
+        }
+        .Link { index } => {
+            let url = toaster.toasts[i].content.address(index)
+            toaster.events.push(.LinkOpened { url })
+        }
+    }
+}
+
+pub fn Toaster.pointer_released(mut toaster: Toaster, x: f64, y: f64, now: u64) {
+    let pressed = toaster.pressed
+    toaster.pressed = .None
+    let swiped = toaster.swipe is .Some(moving) && moving.horizontal is .Some(_)
+    let clicked = pressed is .Some(_) && !swiped && pressed == toaster.target_at(x, y, now)
+    if clicked && pressed is .Some(target) { toaster.click(target, now) }
+    let .Some(swipe) = toaster.swipe else { return }
+    toaster.swipe = .None
+    toaster.changed = true
+    let i = toaster.position(swipe.id)
+    if swipe.exit() is .Some(exit) {
+        toaster.leave(swipe.id, exit, swipe.dx, swipe.dy, .Some(.Dismissed), now)
+    } else if i is .Some(at) {
+        if swipe.horizontal is .None && !clicked && toaster.toasts[at].default_action {
+            toaster.invoke(swipe.id, "default", now)
+        } else {
+            let current = toaster.toasts[at].current(now)
+            let from = Geo { x: current.x + swipe.dx, y: current.y + swipe.dy, ..current }
+            let to = toaster.toasts[at].to
+            toaster.toasts[at].animate(from, to, now)
+        }
+    }
+    if !toaster.stack_area().holds(x, y) { toaster.set_expanded(false, now) }
+}

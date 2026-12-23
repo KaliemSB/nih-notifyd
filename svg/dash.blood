@@ -1,0 +1,161 @@
+/// Dashed outlines: a path cut into the pieces a dash pattern keeps.
+namespace svg
+
+/// Pieces of one path, at most; a longer dashed outline is drawn whole.
+priv const MAX_DASHES: f64 = 20000.0
+
+/// Lengths of dashes and gaps in turn, or nothing when the outline is whole.
+priv fn dash_lengths(data: [u8], raw: Span, reference: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let total: f64 = 0.0
+    let at = skip_ws(data, raw.start, raw.end)
+    while at < raw.end {
+        let end = at
+        while end < raw.end && !is_xml_ws(data[end]) && data[end] != ',' { end += 1 }
+        let length = parse_length(data, Span { start: at, end }, reference, -1.0)
+        if !(length >= 0.0) { return [] }
+        total += length
+        out.push(length)
+        at = skip_ws_comma(data, end, raw.end)
+    }
+    if !(total > 0.0) { return [] }
+    if out.len() % 2 == 1 {
+        for i in 0..out.len() { out.push(out[i]) }
+    }
+    out
+}
+
+/// Cuts lines into dashes as they are drawn.
+priv struct Dasher {
+    lengths: Vec<f64>
+    start: f64
+    index: u64
+    left: f64
+    x: f64
+    y: f64
+    first_x: f64
+    first_y: f64
+    /// The first dash of a closed outline waits here to be joined to the last.
+    held: Vec<Pt>
+    holding: bool
+    drawing: bool
+}
+
+priv fn Dasher.on(d: Dasher) -> bool { d.index % 2 == 0 }
+
+priv fn Dasher.begin(mut d: Dasher, x: f64, y: f64) {
+    d.index = 0
+    d.left = d.start
+    while d.left >= d.lengths[d.index] {
+        d.left -= d.lengths[d.index]
+        d.index = (d.index + 1) % d.lengths.len()
+    }
+    d.left = d.lengths[d.index] - d.left
+    d.x = x
+    d.y = y
+    d.first_x = x
+    d.first_y = y
+    d.held.clear()
+    d.holding = d.on()
+    d.drawing = d.holding
+    if d.holding { d.held.push(Pt { x, y }) }
+}
+
+priv fn Dasher.reach(mut d: Dasher, x: f64, y: f64, mut out: PathBuf) {
+    d.x = x
+    d.y = y
+    if !d.on() { return }
+    if d.holding { d.held.push(Pt { x, y }) } else if d.drawing { out.line_to(x, y) }
+}
+
+priv fn Dasher.line(mut d: Dasher, x: f64, y: f64, mut out: PathBuf) {
+    loop {
+        let dx = x - d.x
+        let dy = y - d.y
+        let length = (dx * dx + dy * dy).sqrt()
+        if length < d.left {
+            d.left -= length
+            d.reach(x, y, mut out)
+            return
+        }
+        let part = if length > 0.0 { d.left / length } else { 1.0 }
+        d.reach(d.x + dx * part, d.y + dy * part, mut out)
+        d.holding = false
+        d.index = (d.index + 1) % d.lengths.len()
+        d.left = d.lengths[d.index]
+        d.drawing = d.on()
+        if d.drawing { out.move_to(d.x, d.y) }
+        if length <= 0.0 && d.left > 0.0 { return }
+    }
+}
+
+priv fn Dasher.finish(mut d: Dasher, closed: bool, mut out: PathBuf) {
+    let whole = d.holding
+    if d.held.len() > 0 {
+        let joins = closed && !whole && d.on() && d.drawing
+        if !joins { out.move_to(d.held[0].x, d.held[0].y) }
+        for i in 1..d.held.len() { out.line_to(d.held[i].x, d.held[i].y) }
+        if closed && whole { out.close() }
+    }
+    d.held.clear()
+}
+
+/// The pieces of `path` a dash pattern keeps, curves as lines no further than `tolerance` away. False when there is nothing to cut.
+priv fn dash_path(path: PathBuf, lengths: Vec<f64>, offset: f64, tolerance: f64, mut out: PathBuf) -> bool {
+    let total: f64 = 0.0
+    for length in lengths { total += length }
+    if !(total > 0.0) || !offset.is_finite() { return false }
+    let box = path_bbox(path)
+    if !box.valid || (box.width() + box.height()) * path.cmds.len().to_f64() / total * lengths.len().to_f64() > MAX_DASHES { return false }
+    out.clear()
+    let d = Dasher {
+        lengths: lengths.clone(), start: offset - (offset / total).floor() * total,
+        index: 0, left: 0.0, x: 0.0, y: 0.0, first_x: 0.0, first_y: 0.0, held: [], holding: false, drawing: false,
+    }
+    let open = false
+    for cmd in path.cmds {
+        match cmd {
+            .Move { x, y } => {
+                if open { d.finish(false, mut out) }
+                d.begin(x, y)
+                open = true
+            }
+            .Line { x, y } => d.line(x, y, mut out)
+            .Quad { cx, cy, x, y } => {
+                let from = Pt { x: d.x, y: d.y }
+                let first = Pt { x: from.x + (cx - from.x) * 2.0 / 3.0, y: from.y + (cy - from.y) * 2.0 / 3.0 }
+                let second = Pt { x: x + (cx - x) * 2.0 / 3.0, y: y + (cy - y) * 2.0 / 3.0 }
+                d.curve(first, second, Pt { x, y }, tolerance, mut out)
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                d.curve(Pt { x: c1x, y: c1y }, Pt { x: c2x, y: c2y }, Pt { x, y }, tolerance, mut out)
+            }
+            .Close => {
+                let x = d.first_x
+                let y = d.first_y
+                d.line(x, y, mut out)
+                d.finish(true, mut out)
+                d.begin(x, y)
+                open = false
+            }
+        }
+    }
+    if open { d.finish(false, mut out) }
+    true
+}
+
+priv fn Dasher.curve(mut d: Dasher, a: Pt, b: Pt, to: Pt, tolerance: f64, mut out: PathBuf) {
+    let from = Pt { x: d.x, y: d.y }
+    let bend = std.f64.max(
+        (from.x - 2.0 * a.x + b.x).abs() + (from.y - 2.0 * a.y + b.y).abs(),
+        (a.x - 2.0 * b.x + to.x).abs() + (a.y - 2.0 * b.y + to.y).abs(),
+    )
+    let steps = std.f64.clamp((0.75 * bend / tolerance).sqrt().ceil(), 1.0, 256.0).to_u64()
+    for i in 1..steps + 1 {
+        let t = i.to_f64() / steps.to_f64()
+        let u = 1.0 - t
+        let x = u * u * u * from.x + 3.0 * u * u * t * a.x + 3.0 * u * t * t * b.x + t * t * t * to.x
+        let y = u * u * u * from.y + 3.0 * u * u * t * a.y + 3.0 * u * t * t * b.y + t * t * t * to.y
+        d.line(x, y, mut out)
+    }
+}

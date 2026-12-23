@@ -1,0 +1,113 @@
+namespace nih.notifyd
+
+priv fn buttons(count: u64) -> Vec<ActionButton> {
+    let out: Vec<ActionButton> = []
+    for i in 0..count {
+        let label = Paragraph { text: "", styles: [], rows: [], size: 12.8, line_height: 18.0, width: 0.0 }
+        out.push(ActionButton { key: "k$i", label, place: NO_BOX })
+    }
+    out
+}
+
+priv fn arranged(lead: f64, rows: u64, progress: bool, widths: Vec<f64>) -> Content {
+    let shape = Sizes { lead, rows, progress, width: text_width(lead, widths) }
+    let height = shape.height(widths)
+    let placed = buttons(widths.len())
+    let places = shape.arrange(height, widths, 1.0, mut placed)
+    let title = Paragraph { text: "", styles: [], rows: [], size: 14.0, line_height: 20.0, width: 0.0 }
+    let out = titled(title, Theme.neutral(true), height)
+    out.places = places
+    out.buttons = move placed
+    out
+}
+
+test "buttons sit beside the text while they and their gaps are narrow" {
+    assert is_inline([])
+    assert is_inline([69.0, 69.0])
+    assert !is_inline([69.0, 70.0])
+}
+
+test "a toast is as high as its text, or as its picture" {
+    assert arranged(0.0, 0, false, []).height == 60.0
+    assert arranged(0.0, 1, false, []).height == 76.0
+    assert arranged(0.0, 1, true, []).height == 88.0
+    assert arranged(IMAGE_SIZE, 0, false, []).height == 72.0
+}
+
+test "no toast is higher than the tallest" {
+    assert arranged(IMAGE_SIZE, 4, true, [200.0, 200.0, 200.0]).height <= MAX_TOAST_HEIGHT
+}
+
+test "inline buttons stand left of the close button, in order" {
+    let content = arranged(0.0, 1, false, [50.0, 60.0])
+    let first = content.buttons[0].place
+    let second = content.buttons[1].place
+    assert second.right + 12 == content.places.close.left
+    assert first.right + 12 == second.left
+    assert first.top == content.places.close.top
+    assert content.places.title.right + 12 == first.left
+}
+
+test "wide buttons go under the text and wrap" {
+    let content = arranged(0.0, 1, false, [120.0, 120.0, 120.0])
+    let first = content.buttons[0].place
+    assert first.left == content.places.title.left
+    assert first.top > content.places.description.bottom
+    assert content.buttons[1].place.top == first.top
+    assert content.buttons[2].place.top == first.bottom + 8
+}
+
+test "the pointer finds the close button and each action" {
+    let content = arranged(0.0, 1, false, [120.0, 120.0])
+    let close = content.places.close
+    assert content.part_at(close.left, close.top, 1.0) == .Some(.Close)
+    assert content.part_at(close.right, close.top, 1.0) is .None
+    let second = content.buttons[1].place
+    assert content.part_at(second.left + 1, second.top + 1, 1.0) == .Some(.Action { index: 1 })
+    assert content.part_at(second.left - 1, second.top + 1, 1.0) is .None
+}
+
+test "buttons past the second row are not there to click" {
+    let content = arranged(0.0, 1, false, [250.0, 250.0, 250.0])
+    let third = content.buttons[2].place
+    assert content.part_at(third.left + 1, third.top + 1, 1.0) is .None
+}
+
+test "clicking an action invokes it and closes the toast" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.TopRight, 1.0)
+        toaster.add(toast_for(1, .Never), arranged(0.0, 1, false, [120.0, 120.0]), 0)
+        let place = arranged(0.0, 1, false, [120.0, 120.0]).buttons[1].place
+        let area = toaster.placed(toaster.toasts[0].current(1000 * MS))
+        let x = area.x + 1.0 + place.left.to_f64() + 5.0
+        let y = area.y + 1.0 + place.top.to_f64() + 5.0
+        toaster.pointer_moved(x, y, 1000 * MS)
+        toaster.pointer_pressed(x, y, 1000 * MS)
+        toaster.pointer_released(x, y, 1000 * MS)
+        assert toaster.events.contains(ToastEvent.ActionInvoked { id: 1, key: "k1" })
+        assert toaster.open_ids().len() == 0
+    }
+}
+
+test "pressing one part and letting go on another does nothing" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.TopRight, 1.0)
+        toaster.add(toast_for(1, .Never), arranged(0.0, 1, false, [120.0, 120.0]), 0)
+        let content = arranged(0.0, 1, false, [120.0, 120.0])
+        let area = toaster.placed(toaster.toasts[0].current(1000 * MS))
+        let y = area.y + content.buttons[0].place.top.to_f64() + 5.0
+        let from = area.x + content.buttons[0].place.right.to_f64() - 2.0
+        let to = area.x + content.buttons[1].place.left.to_f64() + 5.0
+        toaster.pointer_pressed(from, y, 1000 * MS)
+        toaster.pointer_released(to, y, 1000 * MS)
+        assert toaster.events.len() == 0
+        assert toaster.open_ids() == [1u32]
+    }
+}
+
+/// A title alone in a toast of the given height.
+priv fn titled(move title: Paragraph, theme: Theme, height: f64) -> Content {
+    let buttons: Vec<ActionButton> = []
+    let places = Sizes { lead: 0.0, rows: 0, progress: false, width: text_width(0.0, []) }.arrange(height, [], 1.0, mut buttons)
+    Content { title, description: .None, links: [], theme, picture: .None, icon: .None, progress: .None, buttons, places, height }
+}

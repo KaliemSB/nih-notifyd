@@ -1,0 +1,555 @@
+namespace nih.notifyd
+
+/// The number of `size` bytes at `at`, or nothing past the end.
+priv fn number_at(bytes: [u8], at: u64, size: u64, big: bool) -> Option<u64> {
+    if at > bytes.len() || size > bytes.len() - at { return .None }
+    let value: u64 = 0
+    for i in 0..size { value = (value << 8) | bytes[at + if big { i } else { size - 1 - i }].to_u64() }
+    .Some(value)
+}
+
+/// Decode a picture in a format that the image package lacks.
+pub fn read_other_format(bytes: [u8]) -> Option<image.Image> {
+    match number_at(bytes, 0, 4, true)? {
+        0x00000100 => read_ico(bytes),
+        0x49492A00 => read_tiff(bytes, false),
+        0x4D4D002A => read_tiff(bytes, true),
+        _ => .None,
+    }
+}
+
+/// The picture of an icon file with the most colors, and of those the largest.
+priv fn read_ico(bytes: [u8]) -> Option<image.Image> {
+    let best: u64 = 0
+    let best_score: u64 = 0
+    for i in 0..number_at(bytes, 4, 2, false)? {
+        let entry = 6 + i * 16
+        let width = (number_at(bytes, entry, 1, false)? + 255) % 256 + 1
+        let height = (number_at(bytes, entry + 1, 1, false)? + 255) % 256 + 1
+        let score = (number_at(bytes, entry + 6, 2, false)? << 32) + width * height
+        if score >= best_score {
+            best = entry
+            best_score = score
+        }
+    }
+    if best == 0 { return .None }
+    let length = number_at(bytes, best + 8, 4, false)?
+    let start = number_at(bytes, best + 12, 4, false)?
+    if start > bytes.len() || length > bytes.len() - start { return .None }
+    let data = bytes[start..start + length]
+    if number_at(data, 0, 4, true)? == 0x89504E47 {
+        let picture = image.decode(data, image.Caps.default()) catch { _ => return .None }
+        return .Some(picture)
+    }
+    read_icon_bitmap(data)
+}
+
+/// A bitmap as icon files hold it: bottom row first, without a file header, and followed by a mask of what is transparent.
+priv fn read_icon_bitmap(data: [u8]) -> Option<image.Image> {
+    let header = number_at(data, 0, 4, false)?
+    let width = number_at(data, 4, 4, false)?
+    let height = number_at(data, 8, 4, false)? / 2
+    let bits = number_at(data, 14, 2, false)?
+    if header < 40 || header > 124 || width == 0 || height == 0 || width > 256 || height > 256 { return .None }
+    let compression = number_at(data, 16, 4, false)?
+    let has_masks = compression == 3 && (bits == 16 || bits == 32)
+    if compression != 0 && !has_masks { return .None }
+    if !(bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 16 || bits == 24 || bits == 32) { return .None }
+    let masks: [u64; 4] = [0x7c00, 0x3e0, 0x1f, 0]
+    if has_masks {
+        for n in 0..3u64 { masks[n] = number_at(data, 40 + n * 4, 4, false)? }
+        if header >= 56 { masks[3] = number_at(data, 52, 4, false)? }
+    }
+    if masks[0] == 0 || masks[1] == 0 || masks[2] == 0 { return .None }
+    let used = number_at(data, 32, 4, false)?
+    let colors = if bits > 8 { 0 } else if used == 0 || used > 256 { 1 << bits } else { used }
+    let start = header + colors * 4 + if has_masks && header == 40 { 12 } else { 0 }
+    let row_length = (width * bits + 31) / 32 * 4
+    let mask = start + row_length * height
+    let mask_length = (width + 31) / 32 * 4
+    let masked = data.len() >= mask + mask_length * height
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        let row = start + (height - 1 - y) * row_length
+        for x in 0..width {
+            let color = row + x * bits / 8
+            let opaque = true
+            if bits <= 8 {
+                let index = (number_at(data, color, 1, false)? >> (8 - bits - x * bits % 8)) & ((1 << bits) - 1)
+                color = header + index * 4
+                if index >= colors { return .None }
+            }
+            if masked { opaque = (number_at(data, mask + (height - 1 - y) * mask_length + x / 8, 1, false)? >> (7 - x % 8)) & 1 == 0 }
+            let alpha: u64 = 255
+            if bits == 16 || has_masks {
+                let value = number_at(data, color, bits / 8, false)?
+                for n in 0..3u64 { pixels.push(masked_sample(value, masks[n])) }
+                if masks[3] != 0 { alpha = masked_sample(value, masks[3]).to_u64() }
+            } else {
+                let bgra = number_at(data, color, 3, false)?
+                for shift in [16u64, 8, 0] { pixels.push(((bgra >> shift) & 0xff).to_u8()) }
+                if bits == 32 { alpha = number_at(data, color + 3, 1, false)? }
+            }
+            pixels.push(if opaque { alpha.to_u8() } else { 0 })
+        }
+    }
+    .Some(image.Image { w: width.to_u32(), h: height.to_u32(), pixels })
+}
+
+/// The bits of a pixel under a mask, which is not zero, as a sample from 0 to 255.
+priv fn masked_sample(value: u64, mask: u64) -> u8 {
+    let lowest = mask ^ (mask & (mask - 1))
+    let most = mask / lowest
+    (((value & mask) / lowest * 255 + most / 2) / most).to_u8()
+}
+
+/// What a TIFF file says of its first picture. `offsets` and `counts` are of its strips or tiles.
+priv struct Tiff {
+    width: u64 = 0
+    height: u64 = 0
+    bits: u64 = 1
+    compression: u64 = 1
+    photometric: u64 = 0
+    samples: u64 = 1
+    planar: bool = false
+    prediction: u64 = 1
+    is_float: bool = false
+    block_width: u64 = 0
+    block_height: u64 = 0
+    offsets: Vec<u64> = []
+    counts: Vec<u64> = []
+    /// What the JPEG pictures in it share.
+    tables: Vec<u8> = []
+}
+
+/// Largest number of samples, and of bytes, unpacked from a TIFF file, padding of its tiles included.
+priv const TIFF_LIMIT: u64 = 268435456
+
+/// How much a small TIFF file may have unpacked by naming the same bytes for several strips.
+priv const SHARED_LIMIT: u64 = 16777216
+
+priv fn read_tiff_header(bytes: [u8], big: bool) -> Option<Tiff> {
+    let out = Tiff { }
+    let directory = number_at(bytes, 4, 4, big)?
+    for i in 0..number_at(bytes, directory, 2, big)? {
+        let entry = directory + 2 + i * 12
+        let tag = number_at(bytes, entry, 2, big)?
+        let size: u64 = match number_at(bytes, entry + 2, 2, big)? {
+            1 | 7 => 1,
+            3 => 2,
+            4 => 4,
+            _ => continue,
+        }
+        let count = number_at(bytes, entry + 4, 4, big)?
+        if count == 0 || count > bytes.len() { continue }
+        let at = if count * size <= 4 { entry + 8 } else { number_at(bytes, entry + 8, 4, big)? }
+        let first = number_at(bytes, at, size, big)?
+        match tag {
+            256 => out.width = first,
+            257 => out.height = first,
+            258 => out.bits = first,
+            259 => out.compression = first,
+            262 => out.photometric = first,
+            273 | 279 | 324 | 325 => {
+                let known = if tag == 273 || tag == 324 { out.offsets.len() } else { out.counts.len() }
+                if known > 0 { continue }
+                let values: Vec<u64> = []
+                for n in 0..count { values.push(number_at(bytes, at + n * size, size, big)?) }
+                if tag == 273 || tag == 324 { out.offsets = values } else { out.counts = values }
+            }
+            277 => out.samples = first,
+            278 | 323 => out.block_height = first,
+            284 => out.planar = first == 2,
+            317 => {
+                if first > 3 { return .None }
+                out.prediction = first
+            }
+            322 => out.block_width = first,
+            339 => {
+                if first != 1 && first != 3 { return .None }
+                out.is_float = first == 3
+            }
+            347 => {
+                if count > bytes.len() - at { return .None }
+                if out.tables.len() > 0 { continue }
+                for i in at..at + count { out.tables.push(bytes[i]) }
+            }
+            _ => {}
+        }
+    }
+    .Some(out)
+}
+
+priv fn read_tiff(bytes: [u8], big: bool) -> Option<image.Image> {
+    let tiff = read_tiff_header(bytes, big)?
+    let known = match tiff.photometric {
+        0 | 1 => tiff.samples == 1 || tiff.samples == 2,
+        2 => tiff.samples == 3 || tiff.samples == 4,
+        5 => tiff.samples == 4,
+        _ => false,
+    }
+    let whole = !tiff.is_float && (tiff.bits == 8 || tiff.bits == 16 || (tiff.bits == 1 && tiff.samples == 1))
+    let float = tiff.is_float && tiff.bits == 32 && tiff.photometric == 2
+    if !known || !(whole || float) || (tiff.prediction == 3 && !float) { return .None }
+    if (tiff.compression == 4 && tiff.bits != 1) || (tiff.compression == 7 && tiff.bits != 8) { return .None }
+    let width = tiff.width
+    let height = tiff.height
+    if width == 0 || height == 0 || width > 65535 || height > 65535 || width * height > image.Caps.default().max_pixels { return .None }
+    let block_width = if tiff.block_width == 0 { width } else { tiff.block_width }
+    let block_height = if tiff.block_height == 0 { height } else { std.num.min(tiff.block_height, 65535) }
+    if tiff.block_width == 0 { block_height = std.num.min(block_height, height) }
+    if block_width > 65535 { return .None }
+    let across = (width + block_width - 1) / block_width
+    let down = (height + block_height - 1) / block_height
+    let planes = if tiff.planar { tiff.samples } else { 1 }
+    let each = tiff.samples / planes
+    let blocks = across * down * planes
+    if blocks > tiff.offsets.len() || blocks > tiff.counts.len() || blocks * block_width * block_height * each > TIFF_LIMIT { return .None }
+    let row_length = (block_width * each * tiff.bits + 7) / 8
+    if blocks * block_height * row_length > TIFF_LIMIT { return .None }
+    let packed_length: u64 = 0
+    for block in 0..blocks { packed_length += tiff.counts[block] + tiff.tables.len() }
+    if packed_length > std.num.max(bytes.len(), SHARED_LIMIT) { return .None }
+    let samples: Vec<u8> = Vec.filled(width * height * tiff.samples, 0u8)
+    for block in 0..blocks {
+        let plane = block / (across * down)
+        let left = block % across * block_width
+        let top = block / across % down * block_height
+        let rows = if tiff.block_width == 0 { std.num.min(block_height, height - top) } else { block_height }
+        let start = tiff.offsets[block]
+        if start > bytes.len() || tiff.counts[block] > bytes.len() - start { return .None }
+        let packed = bytes[start..start + tiff.counts[block]]
+        let data: Vec<u8> = match tiff.compression {
+            4 => unpack_fax(packed, block_width, rows)?,
+            7 => unpack_jpeg(packed, tiff, block_width, rows, std.num.max(block_height, rows + 15), each)?,
+            _ => unpacked(packed, tiff.compression, row_length * rows)?,
+        }
+        if tiff.prediction > 1 { undo_prediction(mut data, row_length, each, tiff, big) }
+        for y in 0..std.num.min(rows, height - top) {
+            for x in 0..std.num.min(block_width, width - left) {
+                for n in 0..each {
+                    let at = y * row_length + (x * each + n) * tiff.bits / 8
+                    let sample: u64 = match tiff.bits {
+                        1 => ((data[at] >> (7 - x % 8).to_u8()) & 1).to_u64() * 255,
+                        8 => data[at].to_u64(),
+                        32 => shade(number_at(data, at, 4, big)?),
+                        _ => (number_at(data, at, 2, big)? + 128) / 257,
+                    }
+                    samples[((top + y) * width + left + x) * tiff.samples + plane + n] = sample.to_u8()
+                }
+            }
+        }
+    }
+    .Some(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: tiff_colors(tiff, samples) })
+}
+
+/// Samples as red, green, blue and alpha.
+priv fn tiff_colors(tiff: Tiff, samples: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(tiff.width * tiff.height * 4)
+    for i in 0..tiff.width * tiff.height {
+        let at = i * tiff.samples
+        let alpha: u8 = 255
+        if tiff.photometric <= 1 {
+            let gray = if tiff.photometric == 0 { 255 - samples[at] } else { samples[at] }
+            for _ in 0..3 { out.push(gray) }
+            if tiff.samples == 2 { alpha = samples[at + 1] }
+        } else if tiff.photometric == 2 {
+            for n in 0..3u64 { out.push(samples[at + n]) }
+            if tiff.samples == 4 { alpha = samples[at + 3] }
+        } else {
+            let light = 255 - samples[at + 3].to_u32()
+            for n in 0..3u64 { out.push(((255 - samples[at + n].to_u32()) * light / 255).to_u8()) }
+        }
+        out.push(alpha)
+    }
+    out
+}
+
+/// Add to each sample the one before it in its row. The third kind first joins the bytes of floats, kept apart by weight.
+priv fn undo_prediction(mut data: Vec<u8>, row_length: u64, each: u64, tiff: Tiff, big: bool) {
+    let size = tiff.bits / 8
+    if size == 0 { return }
+    let apart = tiff.prediction == 3
+    let unit = if apart { 1 } else { size }
+    for row in 0..data.len() / row_length {
+        let start = row * row_length
+        let i = each * unit
+        while i < row_length {
+            let sum = (number_at(data, start + i, unit, big) ?? 0) + (number_at(data, start + i - each * unit, unit, big) ?? 0)
+            for n in 0..unit { data[start + i + if big { unit - 1 - n } else { n }] = ((sum >> (n * 8)) & 0xff).to_u8() }
+            i += unit
+        }
+        if !apart { continue }
+        let kept = std.bytes.Bytes.with_capacity(row_length)
+        kept.push_bytes(data[start..start + row_length])
+        for n in 0..row_length / size {
+            for weight in 0..size {
+                data[start + n * size + if big { weight } else { size - 1 - weight }] = kept.view_of()[weight * (row_length / size) + n]
+            }
+        }
+    }
+}
+
+/// The bits of a float from 0 to 1, as a sample from 0 to 255.
+priv fn shade(bits: u64) -> u64 {
+    let value = std.f32.from_bits(bits.to_u32()).to_f64()
+    if value > 0.0 { (std.num.min(value, 1.0) * 255.0 + 0.5).floor().to_u64() } else { 0 }
+}
+
+/// Unpack a JPEG picture of `rows` to `most` rows, whose colors a TIFF file keeps as they are instead of as brightness and hue.
+priv fn unpack_jpeg(data: [u8], tiff: Tiff, width: u64, rows: u64, most: u64, each: u64) -> Option<Vec<u8>> {
+    if data.len() < 2 || each == 2 { return .None }
+    let whole = std.bytes.Bytes.with_capacity(data.len() + tiff.tables.len() + 16)
+    whole.push_bytes(b"\xff\xd8")
+    if each == 3 { whole.push_bytes(b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00") }
+    if tiff.tables.len() > 4 { whole.push_bytes(tiff.tables[2..tiff.tables.len() - 2]) }
+    whole.push_bytes(data[2..])
+    let header = image.probe(whole.view_of(), image.Caps.default())?
+    if header.w.to_u64() != width || header.h.to_u64() < rows || header.h.to_u64() > most { return .None }
+    let out: Vec<u8> = Vec.filled(width * rows * each, 0u8)
+    for fourth in [false, true] {
+        if fourth && each != 4 { continue }
+        let shown = if each == 4 { flattened(whole.view_of(), !fourth)? } else { whole.clone() }
+        let picture = image.decode(shown.view_of(), image.Caps.default()) catch { _ => return .None }
+        if picture.w.to_u64() != width || picture.h.to_u64() < rows { return .None }
+        for i in 0..width * rows {
+            for n in 0..std.num.min(each, 3) {
+                let sample = picture.pixels[i * 4 + n].to_u64()
+                if each == 4 { sample = std.num.min((sample * 255 + 64) / 128, 255) }
+                out[i * each + if fourth { 3 } else { n }] = sample.to_u8()
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// A JPEG picture with the fourth channel, or else the first three, at half strength: the decoder only gives their product.
+priv fn flattened(data: [u8], fourth: bool) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 69)
+    out.push_bytes(data)
+    let at: u64 = 2
+    while number_at(data, at, 1, true)? == 0xff {
+        let kind = number_at(data, at + 1, 1, true)?
+        let next = at + 2 + number_at(data, at + 2, 2, true)?
+        if kind >= 0xc0 && kind <= 0xc2 {
+            if number_at(data, at + 9, 1, true)? != 4 { return .None }
+            for n in 0..4u64 {
+                let table = at + 12 + n * 3
+                if number_at(data, table, 1, true)? == 3 { return .None }
+                if (n == 3) == fourth {
+                    let spot = out.slice_mut(table, table + 1)
+                    spot[0] = 3
+                }
+            }
+        }
+        if kind == 0xda {
+            let whole = std.bytes.Bytes.with_capacity(data.len() + 69)
+            whole.push_bytes(out.view_of()[0..at])
+            whole.push_bytes(b"\xff\xdb\x00\x43\x03")
+            for _ in 0..64 { whole.push_byte(0) }
+            whole.push_bytes(data[at..])
+            return .Some(whole)
+        }
+        at = next
+    }
+    .None
+}
+
+/// Bit patterns of the lengths 0 to 63, then of 64 to 2560 in steps of 64, in fax pictures.
+priv const WHITE_RUNS: str = "00110101 000111 0111 1000 1011 1100 1110 1111 10011 10100 00111 01000 001000 000011 110100 110101 101010 101011 0100111 0001100 0001000 0010111 0000011 0000100 0101000 0101011 0010011 0100100 0011000 00000010 00000011 00011010 00011011 00010010 00010011 00010100 00010101 00010110 00010111 00101000 00101001 00101010 00101011 00101100 00101101 00000100 00000101 00001010 00001011 01010010 01010011 01010100 01010101 00100100 00100101 01011000 01011001 01011010 01011011 01001010 01001011 00110010 00110011 00110100 11011 10010 010111 0110111 00110110 00110111 01100100 01100101 01101000 01100111 011001100 011001101 011010010 011010011 011010100 011010101 011010110 011010111 011011000 011011001 011011010 011011011 010011000 010011001 010011010 011000 010011011 00000001000 00000001100 00000001101 000000010010 000000010011 000000010100 000000010101 000000010110 000000010111 000000011100 000000011101 000000011110 000000011111"
+priv const BLACK_RUNS: str = "0000110111 010 11 10 011 0011 0010 00011 000101 000100 0000100 0000101 0000111 00000100 00000111 000011000 0000010111 0000011000 0000001000 00001100111 00001101000 00001101100 00000110111 00000101000 00000010111 00000011000 000011001010 000011001011 000011001100 000011001101 000001101000 000001101001 000001101010 000001101011 000011010010 000011010011 000011010100 000011010101 000011010110 000011010111 000001101100 000001101101 000011011010 000011011011 000001010100 000001010101 000001010110 000001010111 000001100100 000001100101 000001010010 000001010011 000000100100 000000110111 000000111000 000000100111 000000101000 000001011000 000001011001 000000101011 000000101100 000001011010 000001100110 000001100111 0000001111 000011001000 000011001001 000001011011 000000110011 000000110100 000000110101 0000001101100 0000001101101 0000001001010 0000001001011 0000001001100 0000001001101 0000001110010 0000001110011 0000001110100 0000001110101 0000001110110 0000001110111 0000001010010 0000001010011 0000001010100 0000001010101 0000001011010 0000001011011 0000001100100 0000001100101 00000001000 00000001100 00000001101 000000010010 000000010011 000000010100 000000010101 000000010110 000000010111 000000011100 000000011101 000000011110 000000011111"
+
+/// For every 13 bits that can come next, the place in `codes` of the pattern they start with and its length, or zero.
+priv fn run_table(codes: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(8192, 0u16)
+    let place: u16 = 0
+    let value: u64 = 0
+    let length: u64 = 0
+    for c in std.bytes.of_str("$codes ") {
+        if c != ' ' {
+            value = value * 2 + (c - '0').to_u64()
+            length += 1
+            continue
+        }
+        let first = value << (13 - length)
+        for i in first..first + (1 << (13 - length)) { out[i] = place * 16 + length.to_u16() }
+        place += 1
+        value = 0
+        length = 0
+    }
+    out
+}
+
+priv struct BitReader {
+    bytes: Vec<u8>
+    at: u64 = 0
+}
+
+/// The next `count` bits, with zeros after the end.
+priv fn BitReader.peek(bits: BitReader, count: u64) -> u64 {
+    let value: u64 = 0
+    for i in bits.at..bits.at + count {
+        value = (value << 1) | if i / 8 < bits.bytes.len() { (bits.bytes[i / 8].to_u64() >> (7 - i % 8)) & 1 } else { 0 }
+    }
+    value
+}
+
+priv fn BitReader.run(mut bits: BitReader, table: Vec<u16>) -> Option<u64> {
+    let total: u64 = 0
+    while total <= 65535 {
+        let found = table[bits.peek(13)].to_u64()
+        if found == 0 { return .None }
+        bits.at += found % 16
+        let place = found / 16
+        if place < 64 { return .Some(total + place) }
+        total += (place - 63) * 64
+    }
+    .None
+}
+
+/// Unpack a black and white fax picture (Group 4): each row says how its changes of color moved from those of the row above.
+priv fn unpack_fax(data: [u8], width: u64, rows: u64) -> Option<Vec<u8>> {
+    let runs = [run_table(WHITE_RUNS), run_table(BLACK_RUNS)]
+    let bits = BitReader { bytes: [] }
+    for byte in data { bits.bytes.push(byte) }
+    let row_length = (width + 7) / 8
+    let out: Vec<u8> = Vec.filled(row_length * rows, 0u8)
+    let above: Vec<u64> = []
+    for row in 0..rows {
+        let changes: Vec<u64> = []
+        let at: u64 = 0
+        let black: u64 = 0
+        let passed: u64 = 0
+        let is_first = true
+        while at < width {
+            if changes.len() > width || bits.at > bits.bytes.len() * 8 { return .None }
+            while passed < above.len() && (above[passed] < at || (above[passed] == at && !is_first)) { passed += 1 }
+            let next = passed + (passed + black) % 2
+            let above_change = if next < above.len() { above[next] } else { width }
+            let shift: u64 = 3
+            let code = bits.peek(7)
+            if code >= 64 {
+                bits.at += 1
+            } else if code >= 32 {
+                bits.at += 3
+                shift = if code >= 48 { 4 } else { 2 }
+            } else if code >= 16 {
+                bits.at += 3
+                let first = bits.run(runs[black])?
+                let second = bits.run(runs[1 - black])?
+                if at + first < width { changes.push(at + first) }
+                if at + first + second < width { changes.push(at + first + second) }
+                at += first + second
+                is_first = false
+                continue
+            } else if code >= 8 {
+                bits.at += 4
+                at = if next + 1 < above.len() { above[next + 1] } else { width }
+                is_first = false
+                continue
+            } else if code >= 4 {
+                bits.at += 6
+                shift = if code >= 6 { 5 } else { 1 }
+            } else if code >= 2 {
+                bits.at += 7
+                shift = if code == 3 { 6 } else { 0 }
+            } else {
+                return .None
+            }
+            if above_change + shift < at + 3 || above_change + shift > width + 3 { return .None }
+            at = above_change + shift - 3
+            if at < width { changes.push(at) }
+            black = 1 - black
+            is_first = false
+        }
+        let i: u64 = 0
+        while i < changes.len() {
+            let end = if i + 1 < changes.len() { changes[i + 1] } else { width }
+            for x in changes[i]..end { out[row * row_length + x / 8] |= (128u64 >> (x % 8)).to_u8() }
+            i += 2
+        }
+        above = move changes
+    }
+    .Some(out)
+}
+
+/// Unpack a strip or tile to exactly `length` bytes.
+priv fn unpacked(data: [u8], compression: u64, length: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = match compression {
+        1 => {
+            let copied: Vec<u8> = []
+            for i in 0..std.num.min(length, data.len()) { copied.push(data[i]) }
+            copied
+        }
+        5 => unpack_lzw(data, length)?,
+        8 | 32946 => {
+            std.compress.deflate.inflate_into_exact(data, length, std.compress.deflate.DEFAULT_MAX_BLOCKS) catch { _ => return .None }
+        }
+        32773 => unpack_runs(data, length)?,
+        _ => return .None,
+    }
+    if out.len() == length { .Some(out) } else { .None }
+}
+
+/// PackBits: runs of one byte, and stretches copied as they are.
+priv fn unpack_runs(data: [u8], length: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while out.len() < length {
+        let head = number_at(data, at, 1, true)?
+        at += 1
+        if head == 128 { continue }
+        let repeated = head > 128
+        for _ in 0..std.num.min(if repeated { 257 - head } else { head + 1 }, length - out.len()) {
+            out.push(number_at(data, at, 1, true)?.to_u8())
+            if !repeated { at += 1 }
+        }
+        if repeated { at += 1 }
+    }
+    .Some(out)
+}
+
+/// LZW as TIFF writes it: codes from the highest bit down, each width given up one code early.
+priv fn unpack_lzw(data: [u8], length: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let starts: Vec<u64> = []
+    let lengths: Vec<u64> = []
+    let width: u64 = 9
+    let bit: u64 = 0
+    let last: Option<Range> = .None
+    while out.len() < length {
+        if bit + width > data.len() * 8 { return .None }
+        let code: u64 = 0
+        for i in bit..bit + width { code = (code << 1) | ((data[i / 8] >> (7 - i % 8).to_u8()) & 1).to_u64() }
+        bit += width
+        if code == 257 { return .None }
+        if code == 256 {
+            starts = []
+            lengths = []
+            width = 9
+            last = .None
+            continue
+        }
+        let from = out.len()
+        if last is .Some(before) {
+            if starts.len() >= 3838 { return .None }
+            starts.push(before.start)
+            lengths.push(before.end - before.start + 1)
+        }
+        if code < 256 {
+            out.push(code.to_u8())
+        } else {
+            let index = code - 258
+            if index >= starts.len() { return .None }
+            for i in 0..lengths[index] {
+                let next = out[starts[index] + i]
+                out.push(next)
+            }
+        }
+        last = .Some(Range { start: from, end: out.len() })
+        let known = 258 + starts.len()
+        width = if known >= 2047 { 12 } else if known >= 1023 { 11 } else if known >= 511 { 10 } else { 9 }
+    }
+    out.truncate(length)
+    .Some(out)
+}

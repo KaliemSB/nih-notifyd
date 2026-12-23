@@ -1,0 +1,11 @@
+/// `nih-notifyd`: a notification daemon for X11 that looks like a shadcn/ui toast.
+Package {
+    name: "nih-notifyd"
+    version: "0.5.0"
+    src: "src"
+    deps: [Dep { name: "toml", source: .Blood }, Dep { name: "color", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "image", source: .Blood }, Dep { name: "svg", source: .Path { path: "svg" } }]
+    ffi: Ffi {
+        symbols: ["xcb_*", "dbus_*", "FT_*", "hb_*", "Fc*", "malloc_trim", "free", "prctl", "ppoll", "fribidi_*"]
+        linux: Link { libs: ["xcb", "xcb-shape", "xcb-randr", "xcb-screensaver", "xcb-cursor", "dbus-1", "freetype", "harfbuzz", "fontconfig", "fribidi"] }
+    }
+}

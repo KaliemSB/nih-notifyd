@@ -1,0 +1,345 @@
+namespace nih.notifyd
+
+@derive(Copy, Eq, std.Show, std.Default)
+pub struct Style {
+    pub bold: bool
+    pub italic: bool
+    pub underline: bool
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct StyleRun {
+    pub range: Range
+    pub style: Style
+}
+
+/// A clickable part of a text.
+@derive(Eq, std.Show)
+pub struct Link {
+    pub range: Range
+    pub url: str
+}
+
+/// An `<img>` in the body. Its alternative text is part of the text.
+@derive(Eq, std.Show)
+pub struct BodyImage {
+    pub source: str
+    pub alt: Range
+}
+
+/// A body without its tags, and the parts of it that carried meaning, in order, never overlapping.
+@derive(Eq, std.Show, std.Default)
+pub struct RichText {
+    pub text: str
+    pub styles: Vec<StyleRun>
+    pub links: Vec<Link>
+    pub images: Vec<BodyImage>
+}
+
+/// Cut a range out of the text, moving everything after it along.
+pub fn RichText.remove(mut rich: RichText, removed: Range) {
+    let cut = Range { start: std.num.min(removed.start, rich.text.len()), end: std.num.min(removed.end, rich.text.len()) }
+    if cut.is_empty() { return }
+    let head = rich.text[0..cut.start].clone()
+    head.push(rich.text[cut.end..])
+    rich.text = head
+    for run in mut rich.styles { run.range = moved(run.range, cut) }
+    for link in mut rich.links { link.range = moved(link.range, cut) }
+    for image in mut rich.images { image.alt = moved(image.alt, cut) }
+    rich.styles.retain { run => !run.range.is_empty() }
+    rich.links.retain { link => !link.range.is_empty() }
+}
+
+priv fn moved(range: Range, cut: Range) -> Range {
+    Range { start: moved_offset(range.start, cut), end: moved_offset(range.end, cut) }
+}
+
+priv fn moved_offset(at: u64, cut: Range) -> u64 {
+    if at <= cut.start { return at }
+    if at >= cut.end { at - (cut.end - cut.start) } else { cut.start }
+}
+
+pub fn RichText.trim(mut rich: RichText) {
+    let end = rich.text.trim_end().len()
+    let length = rich.text.len()
+    rich.remove(Range { start: end, end: length })
+    let leading = rich.text.len() - rich.text.trim_start().len()
+    rich.remove(Range { start: 0, end: leading })
+}
+
+/// Strip markup tags and decode entities.
+pub fn to_plain(body: str) -> str { parse_markup(body).text }
+
+/// Read a body into text and its meaningful parts. A stray `<` or `&` is kept, unknown tags are dropped, open tags run to the end.
+pub fn parse_markup(body: str) -> RichText {
+    let bytes: [u8] = body
+    let reader = MarkupReader {}
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '<' {
+            if read_tag(body, at) is .Some(found) {
+                reader.apply(found.1)
+                at = found.0
+                continue
+            }
+        } else if b == '&' {
+            if read_entity(body, at) is .Some(found) {
+                reader.text.push_scalar(found.1)
+                at = found.0
+                continue
+            }
+        }
+        let next = at + 1
+        while next < bytes.len() && bytes[next] != '<' && bytes[next] != '&' { next += 1 }
+        reader.text.push(body[at..next])
+        at = next
+    }
+    reader.finish()
+}
+
+priv enum Tag {
+    LineBreak
+    Bold { closing: bool }
+    Italic { closing: bool }
+    Underline { closing: bool }
+    AnchorOpen { url: str }
+    AnchorClose
+    Image { source: str, alt: str }
+    Other
+}
+
+priv struct MarkupReader {
+    text: str = ""
+    styles: Vec<StyleRun> = []
+    links: Vec<Link> = []
+    images: Vec<BodyImage> = []
+    bold: u32 = 0
+    italic: u32 = 0
+    underline: u32 = 0
+    run_start: u64 = 0
+    anchor: Option<Link> = .None
+}
+
+priv fn MarkupReader.style(r: MarkupReader) -> Style {
+    Style { bold: r.bold > 0, italic: r.italic > 0, underline: r.underline > 0 }
+}
+
+priv fn stepped(depth: u32, closing: bool) -> u32 {
+    if !closing { depth + 1 } else if depth > 0 { depth - 1 } else { 0 }
+}
+
+priv fn MarkupReader.apply(mut r: MarkupReader, tag: Tag) {
+    let before = r.style()
+    match tag {
+        .LineBreak => r.text.push("\n"),
+        .Bold(closing) => { r.bold = stepped(r.bold, closing) }
+        .Italic(closing) => { r.italic = stepped(r.italic, closing) }
+        .Underline(closing) => { r.underline = stepped(r.underline, closing) }
+        .AnchorOpen(url) => {
+            r.end_anchor()
+            let start = r.text.len()
+            r.anchor = .Some(Link { range: Range { start, end: start }, url: url.clone() })
+        }
+        .AnchorClose => r.end_anchor(),
+        .Image { source, alt } => {
+            let start = r.text.len()
+            r.text.push(alt)
+            let end = r.text.len()
+            r.images.push(BodyImage { source: source.clone(), alt: Range { start, end } })
+        }
+        .Other => {}
+    }
+    if r.style() != before { r.end_run(before) }
+}
+
+/// Record the text since the last style change as a run of `style`.
+priv fn MarkupReader.end_run(mut r: MarkupReader, style: Style) {
+    let end = r.text.len()
+    if style != Style.default() && r.run_start < end {
+        r.styles.push(StyleRun { range: Range { start: r.run_start, end }, style })
+    }
+    r.run_start = end
+}
+
+priv fn MarkupReader.end_anchor(mut r: MarkupReader) {
+    let end = r.text.len()
+    if r.anchor is .Some(open) {
+        if open.range.start < end && is_allowed(open.url) {
+            r.links.push(Link { range: Range { start: open.range.start, end }, url: open.url.clone() })
+        }
+    }
+    r.anchor = .None
+}
+
+priv fn MarkupReader.finish(move r: MarkupReader) -> RichText {
+    let last = r.style()
+    r.end_run(last)
+    r.end_anchor()
+    let rich = RichText { text: r.text.clone(), styles: r.styles.clone(), links: r.links.clone(), images: r.images.clone() }
+    let text = rich.text.clone()
+    add_bare_urls(text, mut rich.links)
+    rich.trim()
+    rich
+}
+
+priv fn is_letter_or_digit(b: u8) -> bool {
+    let c = std.text.ascii_lower(b)
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+/// Read a tag at `at`, returning where it ends.
+priv fn read_tag(text: str, at: u64) -> Option<(u64, Tag)> {
+    let end = find_from(text, ">", at)?
+    let bytes: [u8] = text
+    let start = at + 1
+    let closing = start < end && bytes[start] == '/'
+    while start < end && bytes[start] == '/' { start += 1 }
+    let name_end = start
+    while name_end < end && is_letter_or_digit(bytes[name_end]) { name_end += 1 }
+    if name_end == start || (bytes[start] >= '0' && bytes[start] <= '9') { return .None }
+    if name_end < end && !is_space(bytes[name_end]) && bytes[name_end] != '/' { return .None }
+    for i in start..end {
+        if bytes[i] == '<' { return .None }
+    }
+    let attributes = text[name_end..end].clone()
+    let tag: Tag = match lower(text[start..name_end]) {
+        "br" => .LineBreak,
+        "b" => .Bold(closing),
+        "i" => .Italic(closing),
+        "u" => .Underline(closing),
+        "a" => if closing { .AnchorClose } else { .AnchorOpen(attribute(attributes, "href") ?? "") },
+        "img" => {
+            if closing {
+                .Other
+            } else {
+                .Image { source: attribute(attributes, "src") ?? "", alt: attribute(attributes, "alt") ?? "" }
+            }
+        }
+        _ => .Other,
+    }
+    .Some((end + 1, tag))
+}
+
+/// Value of a quoted attribute, with entities decoded.
+priv fn attribute(attributes: str, name: str) -> Option<str> {
+    let folded = lower(attributes)
+    let bytes: [u8] = attributes
+    let from: u64 = 0
+    while true {
+        let found = find_from(folded, name, from)?
+        from = found + name.len()
+        let i = from
+        while i < bytes.len() && is_space(bytes[i]) { i += 1 }
+        let starts_a_word = found == 0 || is_space(bytes[found - 1])
+        if !starts_a_word || i >= bytes.len() || bytes[i] != '=' { continue }
+        i += 1
+        while i < bytes.len() && is_space(bytes[i]) { i += 1 }
+        if i >= bytes.len() || (bytes[i] != '"' && bytes[i] != '\'') { return .None }
+        let quote = if bytes[i] == '"' { "\"" } else { "'" }
+        let end = find_from(attributes, quote, i + 1)?
+        return .Some(decode_entities(attributes[i + 1..end]))
+    }
+    .None
+}
+
+priv fn decode_entities(text: str) -> str {
+    let bytes: [u8] = text
+    let out = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] == '&' && read_entity(text, at) is .Some(found) {
+            out.push_scalar(found.1)
+            at = found.0
+            continue
+        }
+        let next = at + 1
+        while next < bytes.len() && bytes[next] != '&' { next += 1 }
+        out.push(text[at..next])
+        at = next
+    }
+    out
+}
+
+/// Read an entity at `at`, returning where it ends and the character it stands for.
+priv fn read_entity(text: str, at: u64) -> Option<(u64, u32)> {
+    let end = find_from(text, ";", at)?
+    if end - at > 10 { return .None }
+    let name = text[at + 1..end].clone()
+    let scalar: u32 = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        _ => numeric_entity(name)?,
+    }
+    .Some((end + 1, scalar))
+}
+
+priv fn numeric_entity(name: str) -> Option<u32> {
+    if !name.starts_with("#") { return .None }
+    let bytes: [u8] = name
+    let hex = bytes.len() > 1 && (bytes[1] == 'x' || bytes[1] == 'X')
+    let first: u64 = if hex { 2 } else { 1 }
+    if first >= bytes.len() { return .None }
+    let base: u64 = if hex { 16 } else { 10 }
+    let value: u64 = 0
+    for i in first..bytes.len() {
+        let digit = std.enc.HEX_VALUES[bytes[i].to_u64()].to_u64()
+        if digit >= base { return .None }
+        value = value * base + digit
+    }
+    if value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) { return .None }
+    .Some(value.to_u32())
+}
+
+/// Any application can send a link, so only web pages and mail open: never local files or arbitrary protocol handlers.
+priv fn is_allowed(url: str) -> bool {
+    let folded = lower(url.trim_start())
+    for scheme in ["https://", "http://", "mailto:"] {
+        if folded.starts_with(scheme) && folded.len() > scheme.len() { return true }
+    }
+    false
+}
+
+/// Make URLs written out in the text clickable, unless an anchor already covers them.
+priv fn add_bare_urls(text: str, mut links: Vec<Link>) {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while next_url(text, at) is .Some(start) {
+        let stop = start
+        while stop < bytes.len() && !ends_url(text, stop) { stop += 1 }
+        let end = stop
+        while end > start && is_sentence_mark(bytes[end - 1]) { end -= 1 }
+        let range = Range { start, end }
+        at = std.num.max(stop, start + 1)
+        let url = text[start..end].clone()
+        let covered = false
+        for link in links {
+            if link.range.overlaps(range) { covered = true }
+        }
+        if !covered && is_allowed(url) { links.push(Link { range, url }) }
+    }
+    links.sort_by { a, b => a.range.start.cmp(b.range.start) }
+}
+
+priv fn next_url(text: str, from: u64) -> Option<u64> {
+    let secure = find_from(text, "https://", from)
+    let open = find_from(text, "http://", from)
+    if secure is .Some(a) && open is .Some(b) { return .Some(std.num.min(a, b)) }
+    if secure is .Some(a) { .Some(a) } else { open }
+}
+
+priv fn ends_url(text: str, at: u64) -> bool {
+    let bytes: [u8] = text
+    let b = bytes[at]
+    if is_space(b) || b == '<' || b == '>' || b == '"' { return true }
+    std.text.matches_at(text, at, "\u{a0}") || std.text.matches_at(text, at, "\u{3000}")
+}
+
+/// Punctuation right after a URL belongs to the sentence, not to the URL.
+priv fn is_sentence_mark(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']' || b == '}' || b == '\''
+}

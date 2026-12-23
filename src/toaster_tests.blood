@@ -1,0 +1,147 @@
+namespace nih.notifyd
+
+priv const MS: u64 = 1000000
+
+priv fn toast_for(id: u32, timeout: Delay) -> Notification needs { std.sys.Fs } {
+    let request = Request { app_name: "test", app_icon: "", summary: "s", body: "b", actions: [], hints: [], expire_timeout: -1 }
+    let n = Incoming.from_request(id, request, 0).present(Config.default())
+    n.timeout = timeout
+    n
+}
+
+priv fn blank(height: f64) -> Content {
+    let title = Paragraph { text: "", styles: [], rows: [], size: 14.0, line_height: 20.0, width: 0.0 }
+    titled(title, Theme.neutral(true), height)
+}
+
+priv fn add(mut toaster: Toaster, id: u32, seconds: f64, now: u64) needs { std.sys.Fs } {
+    toaster.add(toast_for(id, Delay.from_seconds(seconds)), blank(76.0), now)
+}
+
+test "a toast expires when its time is over, and says so" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.BottomRight, 1.0)
+        add(mut toaster, 1, 2.0, 0)
+        assert toaster.next_deadline() == .Some(2000 * MS)
+        assert !toaster.is_due(1999 * MS)
+        assert toaster.is_due(2000 * MS)
+        toaster.expire(false, 2000 * MS)
+        assert toaster.events == [ToastEvent.Closed { id: 1, reason: .Expired }]
+        assert toaster.front() is .None
+    }
+}
+
+test "a loading icon turns until its toast leaves, and rests while the user is away" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.BottomRight, 1.0)
+        let content = blank(76.0)
+        content.icon = .Some(.Loading)
+        toaster.add(toast_for(1, Delay.from_seconds(2.0)), content, 0)
+        toaster.changed = false
+        assert toaster.needs_frame()
+        toaster.expire(true, 2000 * MS)
+        toaster.changed = false
+        assert !toaster.needs_frame()
+        toaster.expire(false, 3000 * MS)
+        assert toaster.needs_frame()
+        toaster.dismiss(1, .None, 3100 * MS)
+        toaster.changed = false
+        assert !toaster.needs_frame()
+    }
+}
+
+test "only a loading icon asks for frames at rest, and only while it is seen" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.BottomRight, 1.0)
+        add(mut toaster, 1, 2.0, 0)
+        toaster.changed = false
+        assert !toaster.needs_frame()
+        let content = blank(76.0)
+        content.icon = .Some(.Loading)
+        toaster.add(toast_for(2, Delay.from_seconds(2.0)), content, 0)
+        add(mut toaster, 3, 2.0, 0)
+        toaster.changed = false
+        assert !toaster.needs_frame()
+        toaster.pointer_moved(100.0, WINDOW_HEIGHT - 40.0, 500 * MS)
+        toaster.changed = false
+        assert toaster.needs_frame()
+    }
+}
+
+test "hovering holds the countdown and leaving starts it again" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.TopRight, 1.0)
+        add(mut toaster, 1, 2.0, 0)
+        toaster.pointer_moved(100.0, 40.0, 500 * MS)
+        assert toaster.next_deadline() is .None
+        toaster.pointer_left(9000 * MS)
+        assert toaster.next_deadline() == .Some(10500 * MS)
+    }
+}
+
+test "a toast waits for a user who is away and then gets its whole time" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.BottomRight, 1.0)
+        add(mut toaster, 1, 2.0, 0)
+        toaster.expire(true, 2000 * MS)
+        assert toaster.next_deadline() == .Some(3000 * MS)
+        toaster.expire(true, 3000 * MS)
+        assert toaster.next_deadline() == .Some(4000 * MS)
+        toaster.expire(false, 4000 * MS)
+        assert toaster.events.len() == 0
+        assert toaster.next_deadline() == .Some(6000 * MS)
+    }
+}
+
+test "a notification with the same id keeps the toast and restarts its time" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.BottomRight, 1.0)
+        add(mut toaster, 1, 2.0, 0)
+        add(mut toaster, 2, 2.0, 0)
+        add(mut toaster, 1, 5.0, 1000 * MS)
+        assert toaster.open_ids() == [2u32, 1]
+        assert toaster.events.len() == 0
+        assert toaster.next_deadline() == .Some(2000 * MS)
+    }
+}
+
+test "a stack tag replaces the toast and reports the old one expired" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.BottomRight, 1.0)
+        let first = toast_for(1, .Never)
+        first.stack_tag = .Some(StackTag { app_name: "volume", tag: "v" })
+        let second = toast_for(2, .Never)
+        second.stack_tag = first.stack_tag.clone()
+        toaster.add(first, blank(76.0), 0)
+        toaster.add(second, blank(76.0), 0)
+        assert toaster.open_ids() == [2u32]
+        assert toaster.events == [ToastEvent.Closed { id: 1, reason: .Expired }]
+    }
+}
+
+test "a swipe past the threshold dismisses and a short one settles back" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.TopRight, 1.0)
+        add(mut toaster, 1, 5.0, 0)
+        toaster.pointer_pressed(100.0, 40.0, 1000 * MS)
+        toaster.pointer_moved(130.0, 40.0, 1000 * MS)
+        toaster.pointer_released(130.0, 40.0, 1000 * MS)
+        assert toaster.front() == .Some(1)
+        toaster.pointer_pressed(100.0, 40.0, 2000 * MS)
+        toaster.pointer_moved(141.0, 40.0, 2000 * MS)
+        toaster.pointer_released(141.0, 40.0, 2000 * MS)
+        assert toaster.events == [ToastEvent.Closed { id: 1, reason: .Dismissed }]
+    }
+}
+
+test "a click invokes the default action" {
+    provide { std.sys.Fs.Empty } {
+        let toaster = Toaster.new(.TopRight, 1.0)
+        let n = toast_for(1, .Never)
+        n.default_action = true
+        toaster.add(n, blank(76.0), 0)
+        toaster.pointer_pressed(100.0, 40.0, 1000 * MS)
+        toaster.pointer_released(101.0, 40.0, 1000 * MS)
+        assert toaster.events == [ToastEvent.ActionInvoked { id: 1, key: "default" }, ToastEvent.Closed { id: 1, reason: .Dismissed }]
+    }
+}

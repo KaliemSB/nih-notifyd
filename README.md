@@ -1,9 +1,9 @@
 # nih-notifyd
 
 A notification daemon for X11 that looks like a [shadcn/ui](https://ui.shadcn.com) toast.
-Written in Rust with [GPUI](https://github.com/zed-industries/gpui), the UI framework
-behind the Zed editor, and drawn with [gpuicn](https://github.com/karyalabs/gpuicn)'s
-shadcn components for it. Inspired by [dunst](https://github.com/dunst-project/dunst). A
+Written in [Blood](https://github.com/anomalyco/blood) and drawn on the processor, so it
+needs no GPU driver and stays at a few megabytes of memory. Inspired by
+[dunst](https://github.com/dunst-project/dunst). A
 sibling of [nih-menu](https://github.com/KaliemSB/nih-menu), a launcher in the shadcn/ui
 command menu look.
 
@@ -25,7 +25,8 @@ colors and corner radius. See [Themes](#themes).
 > - It has run on one machine: Arch Linux with i3, picom and an NVIDIA GPU. Nothing
 >   else has been tried.
 > - There is no support, no roadmap and no promise that anything keeps working.
-> - It uses 10 to 30 times the memory of dunst.
+> - It is written in Blood, a language that is itself pre-alpha and changes without
+>   notice, so it builds with one exact version of the compiler.
 >
 > If you want a notification daemon you can rely on, use
 > [dunst](https://github.com/dunst-project/dunst). If you want to poke at this one,
@@ -136,12 +137,14 @@ Rules can still recolor single notifications on top of the theme (`background`,
 - **A compositor**, for example [picom](https://github.com/yshui/picom). Rounded corners,
   the stack and the shadow rely on transparency; without one they are drawn black.
   See [picom shadows](#picom-shadows) if a faint box shows around the toasts.
-- **A GPU with Vulkan.** GPUI renders on the GPU.
-- **A font with real bold and italic faces.** GPUI treats a variable font as a single
-  weight. [Geist](https://github.com/vercel/geist-font) (static files, not the variable
-  one) is what shadcn/ui uses and what this was built with, and is picked first when
-  installed. GeistMono Nerd Font also works; Inter and others work too. When none is
-  installed, the Geist that gpuicn bundles is used, which has no italic.
+- **A few libraries** that a desktop with X11 usually has: libxcb and xcb-util-cursor,
+  D-Bus, FreeType, HarfBuzz, FriBidi and fontconfig. The installer names the packages when
+  one is missing.
+- **A font with bold and italic faces**, optionally.
+  [Geist](https://github.com/vercel/geist-font) is what shadcn/ui uses and what this was
+  built with, and is picked first when installed. GeistMono Nerd Font, Inter and others
+  work too. When none is installed, a Geist that comes with the program is used, which has
+  no italic.
 
 ### picom shadows
 
@@ -160,9 +163,6 @@ rules = (
 );
 ```
 
-A rule on `_COMPTON_SHADOW = 0` instead does not work reliably: the property is set just
-after the window appears, and picom only evaluates rules once it does.
-
 ## Install
 
 ```sh
@@ -171,13 +171,14 @@ curl -fsSL https://raw.githubusercontent.com/KaliemSB/nih-notifyd/main/install.s
 
 This downloads the latest [release](https://github.com/KaliemSB/nih-notifyd/releases),
 checks its checksum and puts `nih-notifyd` and `nih-notifyctl` in `~/.local/bin`, with
-a commented `config.example.toml` in `~/.config/nih/notifyd`. It warns about a missing
-Vulkan loader, compositor or `PATH` entry, and about another notification daemon already
-running. Set `NIH_NOTIFYD_VERSION=v0.1.0` to pin a release or `NIH_NOTIFYD_INSTALL_DIR`
+a commented `config.example.toml` in `~/.config/nih/notifyd`. It stops before replacing
+anything when a library is missing, and warns about a missing compositor or `PATH` entry
+and about another notification daemon already running. Set `NIH_NOTIFYD_VERSION=v0.1.0` to
+pin a release or `NIH_NOTIFYD_INSTALL_DIR`
 to install elsewhere; pass `--uninstall` (`... | bash -s -- --uninstall`) to remove it.
 
-The prebuilt binary is x86_64 only and built on Arch Linux, so it needs glibc 2.44 or
-newer: Arch and other rolling distributions. Elsewhere, build from source.
+The prebuilt binary is x86_64 only and needs glibc 2.38 or newer: Arch, Debian 13, Ubuntu
+24.04, Fedora 39 and anything later. Elsewhere, build from source.
 
 Start it before other applications, for example from your i3 config. Some, such as
 Discord, check what the notification daemon supports only once, when they start, and
@@ -187,15 +188,17 @@ Emoji need an emoji font, such as `noto-fonts-emoji`; without one they draw as b
 
 ## Build
 
-Needs the Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it for you)
-and GPUI's Linux build dependencies: at least the development files for xcb,
-xkbcommon, fontconfig, freetype and Vulkan.
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.19, the version pinned in
+`workspace.blood`, with clang and lld, and the development files of the libraries under
+[Requirements](#requirements).
 
 ```sh
-cargo build --release
+blood build nih.notifyd.main -o nih-notifyd
+blood build nih.notifyctl.main -o nih-notifyctl
 ```
 
-This produces `target/release/nih-notifyd` and `target/release/nih-notifyctl`.
+Blood builds for processors with AVX2. Set `BLOOD_CPU=x86-64` for binaries that run on any
+x86_64 processor, as the released ones do. `blood test` runs the tests.
 
 ## Run
 
@@ -283,17 +286,17 @@ Signals work too: `SIGUSR1` pauses, `SIGUSR2` resumes, `SIGHUP` reloads.
 
 ## Resource use
 
-Measured once, release build, on an NVIDIA GPU through WSL2. Treat as a rough idea.
+Measured on Arch Linux on a virtual display (PSS, the daemon's own share of memory).
 
-| State | Memory (RSS) | CPU |
+| State | Memory | CPU |
 |---|---|---|
-| Started, no toast shown yet | 17 MB | 0% |
-| Three toasts on screen | 170 MB | 0.6% |
-| Idle again after the first toast | 170 MB | 0.4% |
+| Started, no toast shown yet | 3 MB | 0% |
+| Toasts with images, icons and emoji on screen | 5 to 6.5 MB | 0% once they stand still |
+| A loading icon turning | 6 MB | 4% of one core at 240 Hz, 1% at 60 Hz |
+| Idle again, after 200 toasts | 3.5 MB | 0% |
 
-The jump happens once, when the first toast loads the GPU driver stack, and that
-memory is not given back. dunst uses a few megabytes. This is the price of drawing
-notifications with a GPU UI toolkit.
+Up to version 0.5.0, which drew with a GPU toolkit, it held about 135 MB from the first
+toast on.
 
 ## Known gaps
 
@@ -304,22 +307,22 @@ Compared to dunst, and in general:
 - No context menu, no configurable mouse buttons, no duplicate stacking.
 - The configuration file is not watched; reloading is manual.
 - Rule wildcards support `*` and `?` only.
-- A small amount of CPU is used while idle after the first toast.
 
 ## Credits
 
 - [dunst](https://github.com/dunst-project/dunst), the inspiration. The feature set,
   the rule and format-string ideas, the stack tag hints and the control commands all
   follow its lead. No dunst code is used.
-- [GPUI](https://github.com/zed-industries/gpui) by Zed Industries, which draws
-  everything.
-- [gpuicn](https://github.com/karyalabs/gpuicn), whose shadcn components
-  (toast surface, buttons, progress bar, spinner, theme) the toasts are made of.
+- [Blood](https://github.com/anomalyco/blood) by Anomaly, the language. `svg/` is an
+  extended copy of its SVG renderer (MIT license).
+- [gpuicn](https://github.com/karyalabs/gpuicn), whose shadcn components for GPUI the
+  toasts were made of up to 0.5.0, and whose measures and default theme they keep.
 - [shadcn/ui](https://ui.shadcn.com), whose toast component the look and the stacking
   behavior are ported from.
-- [Lucide](https://lucide.dev) for the icons, through gpui-icons (ISC license).
+- [Lucide](https://lucide.dev) for the icons (ISC license).
 - [Geist](https://github.com/vercel/geist-font) by Vercel, the typeface it is meant to
-  be seen in.
+  be seen in. A copy comes with the program, under the
+  [SIL Open Font License](licenses/Geist-OFL.txt).
 
 ## License
 

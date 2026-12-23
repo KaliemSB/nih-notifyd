@@ -1,0 +1,186 @@
+namespace nih.notifyd
+
+/// How a character takes part in line breaking: the classes of Unicode's UAX #14 for scripts that need no dictionary.
+@derive(Copy, Eq)
+priv enum Break {
+    Space
+    ZeroWidth
+    Joiner
+    Glue
+    Mark
+    After
+    Hyphen
+    Dash
+    Exclamation
+    Infix
+    Slash
+    Quote
+    Open
+    Close
+    CloseParen
+    NonStarter
+    Ellipsis
+    Prefix
+    Postfix
+    Digit
+    Ideograph
+    Flag
+    Skin
+    Letter
+}
+
+priv fn between(c: u32, first: u32, last: u32) -> bool { c >= first && c <= last }
+
+priv fn ascii_break(c: u32) -> Break {
+    if between(c, '0', '9') { return .Digit }
+    if c == ' ' { return .Space }
+    if c == '\t' || c == '|' { return .After }
+    if c == '-' { return .Hyphen }
+    if c == '!' || c == '?' { return .Exclamation }
+    if c == ',' || c == '.' || c == ':' || c == ';' { return .Infix }
+    if c == '/' { return .Slash }
+    if c == '"' || c == '\'' { return .Quote }
+    if c == '(' || c == '[' || c == '{' { return .Open }
+    if c == ')' || c == ']' { return .CloseParen }
+    if c == '}' { return .Close }
+    if c == '$' || c == '+' || c == '\\' { return .Prefix }
+    if c == '%' { .Postfix } else { .Letter }
+}
+
+priv fn punctuation_break(c: u32) -> Option<Break> {
+    match c {
+        0x200B => .Some(.ZeroWidth),
+        0x2060 | 0xFEFF => .Some(.Joiner),
+        0xA0 | 0x202F | 0x2007 | 0x2011 => .Some(.Glue),
+        0xAD | 0x2010 | 0x2012 | 0x2013 => .Some(.After),
+        0x2014 => .Some(.Dash),
+        0xAB | 0xBB | 0x2018 | 0x2019 | 0x201B | 0x201C | 0x201D | 0x201F | 0x2039 | 0x203A => .Some(.Quote),
+        0xA1 | 0xBF | 0x201A | 0x201E => .Some(.Open),
+        0x2024 | 0x2025 | 0x2026 => .Some(.Ellipsis),
+        0xA3 | 0xA4 | 0xA5 | 0xB1 | 0x20AC | 0x2116 => .Some(.Prefix),
+        0xA2 | 0xB0 | 0x2030 | 0x2031 | 0x2032 | 0x2033 | 0x2103 => .Some(.Postfix),
+        0x3001 | 0x3002 | 0xFF0C | 0xFF0E => .Some(.Close),
+        0xFF01 | 0xFF1F => .Some(.Exclamation),
+        0x3005 | 0x301C | 0x303B | 0x309B | 0x309C | 0x309D | 0x309E | 0x30A0 | 0x30FB | 0x30FC | 0x30FD | 0x30FE => {
+            .Some(.NonStarter)
+        }
+        0x3041 | 0x3043 | 0x3045 | 0x3047 | 0x3049 | 0x3063 | 0x3083 | 0x3085 | 0x3087 | 0x308E => .Some(.NonStarter),
+        0x30A1 | 0x30A3 | 0x30A5 | 0x30A7 | 0x30A9 | 0x30C3 | 0x30E3 | 0x30E5 | 0x30E7 | 0x30EE => .Some(.NonStarter),
+        0x3008 | 0x300A | 0x300C | 0x300E | 0x3010 | 0x3014 | 0x3016 | 0x3018 | 0x301A | 0xFF08 | 0xFF3B => .Some(.Open),
+        0x3009 | 0x300B | 0x300D | 0x300F | 0x3011 | 0x3015 | 0x3017 | 0x3019 | 0x301B | 0xFF09 | 0xFF3D => .Some(.Close),
+        _ => .None,
+    }
+}
+
+priv fn break_class(c: u32) -> Break {
+    if c < 0x80 { return ascii_break(c) }
+    if punctuation_break(c) is .Some(known) { return known }
+    if between(c, 0x1F3FB, 0x1F3FF) { return .Skin }
+    if between(c, 0x1F1E6, 0x1F1FF) { return .Flag }
+    if between(c, 0x2000, 0x200A) || c == 0x1680 || c == 0x3000 { return .After }
+    if between(c, 0x660, 0x669) || between(c, 0x6F0, 0x6F9) || between(c, 0x966, 0x96F) { return .Digit }
+    let width = std.text.char_width(std.text.Char(c))
+    if c == 0x200D || width == 0 { .Mark } else if width == 2 { .Ideograph } else { .Letter }
+}
+
+/// What the text before a position ends with.
+@derive(Copy)
+priv struct BreakState {
+    /// The last character that is not a space or a combining mark.
+    before: Break
+    /// The class before that one.
+    earlier: Break
+    spaces: bool
+    /// The last character was a zero-width joiner.
+    joined: bool
+    /// Regional indicators at the end, in pairs.
+    odd_flag: bool
+    /// The end of the text is part of a number.
+    numeric: bool
+}
+
+/// Whether a line may break between the text `s` describes and a character of class `after`.
+priv fn BreakState.allows(s: BreakState, after: Break) -> bool {
+    let before = s.before
+    if after is .Space | .ZeroWidth { return false }
+    if before == .ZeroWidth { return true }
+    if s.joined || (after == .Mark && !s.spaces) { return false }
+    if after == .Joiner || (before == .Joiner && !s.spaces) { return false }
+    if before == .Glue && !s.spaces { return false }
+    if after == .Glue && !s.spaces && !(before is .After | .Hyphen) { return false }
+    if after is .Close | .CloseParen | .Exclamation | .Slash | .Infix { return false }
+    if before == .Open { return false }
+    if before is .Close | .CloseParen && after == .NonStarter { return false }
+    if before == .Dash && after == .Dash { return false }
+    if s.spaces { return true }
+    if after == .Quote || before == .Quote { return false }
+    if after is .After | .Hyphen | .NonStarter | .Ellipsis { return false }
+    if before == .Hyphen && s.earlier == .Space && after == .Letter { return false }
+    if before == .Dash || after == .Dash { return true }
+    let word = before is .Letter | .Digit
+    if word && after is .Letter | .Digit { return false }
+    if before == .Prefix && after is .Ideograph | .Skin { return false }
+    if before == .Ideograph && after == .Postfix { return false }
+    if before is .Prefix | .Postfix && after == .Letter { return false }
+    if before == .Letter && after is .Prefix | .Postfix { return false }
+    if s.numeric && after is .Prefix | .Postfix { return false }
+    if after == .Digit && before is .Prefix | .Postfix | .Hyphen | .Infix { return false }
+    if after == .Digit && before == .Slash && s.numeric { return false }
+    if before is .Prefix | .Postfix && after == .Open { return false }
+    if before == .Infix && after == .Letter { return false }
+    if word && after == .Open { return false }
+    if before == .CloseParen && after is .Letter | .Digit { return false }
+    if before == .Flag && after == .Flag { return !s.odd_flag }
+    if before == .Ideograph && after == .Skin { return false }
+    true
+}
+
+/// The byte offsets in `text` before which a line may break, in order.
+pub fn line_breaks(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let started = false
+    let state = BreakState { before: .Space, earlier: .Space, spaces: false, joined: false, odd_flag: false, numeric: false }
+    let at: u64 = 0
+    for c: u32 in text.chars() {
+        let here = at
+        at += scalar_size(c)
+        if c == '\n' {
+            out.push(at)
+            started = false
+            continue
+        }
+        let class = break_class(c)
+        if started && state.allows(class) { out.push(here) }
+        if !started {
+            let first = if class == .Mark { Break.Letter } else { class }
+            state = BreakState {
+                before: first,
+                earlier: .Space,
+                spaces: false,
+                joined: false,
+                odd_flag: first == .Flag,
+                numeric: first == .Digit,
+            }
+            started = true
+            continue
+        }
+        if class == .Space {
+            state.spaces = true
+            state.joined = false
+            continue
+        }
+        if class == .Mark && !state.spaces {
+            state.joined = c == 0x200D
+            continue
+        }
+        let base = if class == .Mark { Break.Letter } else { class }
+        state.odd_flag = base == .Flag && !(state.before == .Flag && state.odd_flag && !state.spaces)
+        let carries = base is .Infix | .Slash | .Close | .CloseParen
+        state.numeric = base == .Digit || (carries && state.numeric && !state.spaces)
+        state.earlier = if state.spaces { Break.Space } else { state.before }
+        state.before = base
+        state.spaces = false
+        state.joined = c == 0x200D
+    }
+    out
+}

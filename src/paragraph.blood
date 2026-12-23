@@ -1,0 +1,267 @@
+namespace nih.notifyd
+
+pub const LINE_HEIGHT: f64 = 20.0
+
+/// One row of a wrapped text.
+pub struct Row {
+    pub glyphs: Vec<Glyph>
+    /// Where the row starts on its unwrapped line.
+    pub start: f64
+    pub width: f64
+    /// From the top of the row down to the baseline.
+    pub baseline: f64
+    /// From the top of the row down to where it is underlined.
+    pub underline: f64
+}
+
+/// A text laid out for drawing.
+pub struct Paragraph {
+    /// What is drawn: the text given, perhaps cut short with an ellipsis.
+    pub text: str
+    pub styles: Vec<StyleRun>
+    pub rows: Vec<Row>
+    pub size: f64
+    pub line_height: f64
+    /// Width of the widest line before wrapping.
+    pub width: f64
+}
+
+/// How a text is set.
+@derive(Copy)
+pub struct Setting {
+    pub face: FaceKind
+    pub size: f64
+    pub line_height: f64
+    /// Rows are at most this wide; without it, a line is one row.
+    pub width: Option<f64>
+    pub max_rows: u64
+}
+
+/// How far into the space below the baseline an underline sits.
+priv const UNDERLINE_DEPTH: f64 = 0.618
+priv const ELLIPSIS: str = "…"
+
+/// Set a text over at most `max_rows` rows, ending in an ellipsis when it does not fit.
+pub fn Fonts.paragraph(mut fonts: Fonts, text: str, styles: Vec<StyleRun>, setting: Setting) -> Paragraph
+    needs { FontLibraries, std.Unsafe }
+{
+    let end = if setting.width is .Some(width) { fonts.cut(text, width, setting) } else { text.len() }
+    let shown = text.clone()
+    let kept = styles.clone()
+    if end < text.len() {
+        shown = "${text[0..end]}$ELLIPSIS"
+        for run in mut kept {
+            if run.range.end >= end && run.range.start < end { run.range.end = shown.len() }
+        }
+        kept.retain { run => run.range.start < end }
+    }
+    let out = Paragraph { text: shown.clone(), styles: kept.clone(), rows: [], size: setting.size, line_height: setting.line_height, width: 0.0 }
+    let from: u64 = 0
+    while out.rows.len() < setting.max_rows {
+        let stop = find_from(shown, "\n", from) ?? shown.len()
+        let line = fonts.shape(shown, Range { start: from, end: stop }, kept, setting.face, setting.size)
+        out.width = std.f64.max(out.width, line.width)
+        wrap(line, shown, stop, setting, mut out.rows)
+        if stop >= shown.len() { break }
+        from = stop + 1
+    }
+    out
+}
+
+/// Add the rows of one line, breaking where a word would cross `width`.
+priv fn wrap(line: ShapedLine, text: str, end: u64, setting: Setting, mut rows: Vec<Row>) {
+    let baseline = (setting.line_height - line.ascent - line.descent) / 2.0 + line.ascent
+    let underline = baseline + line.descent * UNDERLINE_DEPTH
+    let limit = setting.width ?? std.f64.INFINITY
+    let bytes: [u8] = text
+    let glyphs = line.glyphs
+    let origin = if glyphs.len() > 0 { glyphs[0].index } else { 0 }
+    let start = lowest_index(glyphs, origin)
+    let breaks: Vec<u64> = []
+    for at in line_breaks(text[start..end]) { breaks.push(at + start) }
+    let first: u64 = 0
+    let first_x = 0.0
+    let candidate: Option<u64> = .None
+    let segment: Option<u64> = .None
+    let i: u64 = 0
+    while i < glyphs.len() {
+        let next = i + 1
+        while next < glyphs.len() && glyphs[next].index == glyphs[i].index { next += 1 }
+        if bytes[glyphs[i].index] != ' ' {
+            let here = segment_of(breaks, glyphs[i].index)
+            if segment is .Some(current) && current != here { candidate = .Some(i) }
+            segment = .Some(here)
+        }
+        let next_x = if next < glyphs.len() { glyphs[next].x } else { line.width }
+        if next_x - first_x > limit && i > first && rows.len() + 1 < setting.max_rows {
+            let stop = candidate ?? i
+            rows.push(row_of(bytes, glyphs, first, stop, first_x, glyphs[stop].x, baseline, underline))
+            first = stop
+            first_x = glyphs[stop].x
+            candidate = .None
+        }
+        i = next
+    }
+    if rows.len() < setting.max_rows { rows.push(row_of(bytes, glyphs, first, glyphs.len(), first_x, line.width, baseline, underline)) }
+}
+
+priv fn lowest_index(glyphs: Vec<Glyph>, origin: u64) -> u64 {
+    let least = origin
+    for glyph in glyphs { least = std.num.min(least, glyph.index) }
+    least
+}
+
+/// How many of `breaks` are at or before `at`: the number of the unbreakable piece it is in.
+priv fn segment_of(breaks: Vec<u64>, at: u64) -> u64 {
+    let count: u64 = 0
+    for point in breaks {
+        if point <= at { count += 1 }
+    }
+    count
+}
+
+priv fn row_of(bytes: [u8], glyphs: Vec<Glyph>, first: u64, stop: u64, start: f64, end: f64, baseline: f64, underline: f64) -> Row {
+    let own: Vec<Glyph> = []
+    let turned = false
+    for i in first..stop {
+        own.push(glyphs[i])
+        if glyphs[i].level > 0 { turned = true }
+    }
+    if !turned { return Row { glyphs: own, start, width: end - start, baseline, underline } }
+    while own.len() > 1 && bytes[own[own.len() - 1].index] == ' ' { own.truncate(own.len() - 1) }
+    let width = arrange_row(mut own)
+    Row { glyphs: own, start: 0.0, width, baseline, underline }
+}
+
+/// Where to cut a text so that it fits its rows with an ellipsis, or its length when it fits.
+priv fn Fonts.cut(mut fonts: Fonts, text: str, width: f64, setting: Setting) -> u64
+    needs { FontLibraries, std.Unsafe }
+{
+    if setting.max_rows == 1 {
+        let whole = fonts.shape(text, Range { start: 0, end: text.len() }, [], setting.face, setting.size)
+        if whole.width.ceil() <= width { return text.len() }
+        return fonts.cut_row(text, width, setting)
+    }
+    let ellipsis = fonts.char_width(0x2026, setting.face, setting.size)
+    let breaks = line_breaks(text)
+    let next_break: u64 = 0
+    let last_row = setting.max_rows - 1
+    let row: u64 = 0
+    let used: f64 = 0.0
+    let row_start: u64 = 0
+    let candidate: u64 = 0
+    let candidate_used: f64 = 0.0
+    let inked = false
+    let cut: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        while next_break < breaks.len() && breaks[next_break] < at { next_break += 1 }
+        let breaks_here = next_break < breaks.len() && breaks[next_break] == at
+        if text[at..end] == "\n" || text[at..end] == "\r\n" {
+            if row >= last_row && text[end..].trim().len() > 0 { return trimmed_end(text, cut) }
+            row += 1
+            used = 0.0
+            inked = false
+            candidate = 0
+            candidate_used = 0.0
+            row_start = end
+            cut = end
+            at = end
+            continue
+        }
+        let step = fonts.cluster_width(text[at..end].clone(), setting)
+        if breaks_here && inked {
+            candidate = at
+            candidate_used = used
+        }
+        if text[at..end] != " " { inked = true }
+        used += step
+        if row < last_row {
+            if used > width && at > row_start {
+                if candidate > row_start && used - candidate_used <= width {
+                    row_start = candidate
+                    used -= candidate_used
+                } else {
+                    row_start = at
+                    used = step
+                }
+                candidate = 0
+                row += 1
+                cut = row_start
+                if row == last_row { cut = fonts.fitting(text, row_start, end, width - ellipsis, setting) }
+            }
+        } else if used + ellipsis <= width {
+            cut = end
+        }
+        if row >= last_row && used > width { return trimmed_end(text, cut) }
+        at = end
+    }
+    text.len()
+}
+
+/// How far the text from `start` to `end` fits in `width`.
+priv fn Fonts.fitting(mut fonts: Fonts, text: str, start: u64, end: u64, width: f64, setting: Setting) -> u64
+    needs { FontLibraries, std.Unsafe }
+{
+    let used: f64 = 0.0
+    let at = start
+    while at < end {
+        let next = std.text.next_grapheme(text, at)
+        used += fonts.cluster_width(text[at..next].clone(), setting)
+        if used > width { break }
+        at = next
+    }
+    at
+}
+
+priv fn Fonts.cut_row(mut fonts: Fonts, text: str, width: f64, setting: Setting) -> u64
+    needs { FontLibraries, std.Unsafe }
+{
+    let ellipsis = fonts.char_width(0x2026, setting.face, setting.size)
+    let used: f64 = 0.0
+    let cut: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if used + ellipsis < width { cut = at }
+        let end = std.text.next_grapheme(text, at)
+        used += fonts.cluster_width(text[at..end].clone(), setting)
+        if used.floor() > width { return trimmed_end(text, cut) }
+        at = end
+    }
+    text.len()
+}
+
+priv fn Fonts.cluster_width(mut fonts: Fonts, cluster: str, setting: Setting) -> f64
+    needs { FontLibraries, std.Unsafe }
+{
+    let width = 0.0
+    for c: u32 in cluster.chars() { width += fonts.char_width(c, setting.face, setting.size) }
+    width
+}
+
+/// Leave no spaces or punctuation before the ellipsis.
+priv fn trimmed_end(text: str, end: u64) -> u64 {
+    let bytes: [u8] = text
+    let at = end
+    while at > 0 && (is_space(bytes[at - 1]) || is_punctuation(bytes[at - 1])) { at -= 1 }
+    at
+}
+
+priv fn is_punctuation(b: u8) -> bool {
+    (b >= '!' && b <= '/') || (b >= ':' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~')
+}
+
+/// Which character of the text is at `x`, `y` from its top left corner.
+pub fn Paragraph.index_at(text: Paragraph, x: f64, y: f64) -> Option<u64> {
+    if x < 0.0 || y < 0.0 { return .None }
+    let number = (y / text.line_height).to_u64()
+    if number >= text.rows.len() || x >= text.rows[number].width { return .None }
+    let start = text.rows[number].start
+    let found: Option<u64> = .None
+    for glyph in text.rows[number].glyphs {
+        if glyph.x - start > x { break }
+        found = .Some(glyph.index)
+    }
+    found
+}

@@ -1,0 +1,709 @@
+namespace nih.notifyd
+
+/// fontconfig: which file holds a font.
+pub extern service Fc {
+    fn init() -> i32 = "FcInit";
+    fn finish() = "FcFini";
+    fn pattern() -> u64 = "FcPatternCreate";
+    fn destroy(pattern: u64) = "FcPatternDestroy";
+    fn add_string(pattern: u64, object: std.ffi.CStr, @ptr value: [u8]) -> i32 = "FcPatternAddString";
+    fn add_integer(pattern: u64, object: std.ffi.CStr, value: i32) -> i32 = "FcPatternAddInteger";
+    fn add_charset(pattern: u64, object: std.ffi.CStr, set: u64) -> i32 = "FcPatternAddCharSet";
+    fn charset() -> u64 = "FcCharSetCreate";
+    fn charset_add(set: u64, c: u32) -> i32 = "FcCharSetAddChar";
+    fn charset_destroy(set: u64) = "FcCharSetDestroy";
+    fn substitute(config: u64, pattern: u64, kind: i32) -> i32 = "FcConfigSubstitute";
+    fn defaults(pattern: u64) = "FcDefaultSubstitute";
+    fn find(config: u64, pattern: u64, mut result: i32) -> u64 = "FcFontMatch";
+    fn get_string(pattern: u64, object: std.ffi.CStr, n: i32, mut value: u64) -> i32 = "FcPatternGetString";
+    fn get_integer(pattern: u64, object: std.ffi.CStr, n: i32, mut value: i32) -> i32 = "FcPatternGetInteger";
+}
+
+/// FreeType: the shapes of glyphs.
+pub extern service Ft {
+    fn init(mut library: u64) -> i32 = "FT_Init_FreeType";
+    fn set_property(library: u64, module: std.ffi.CStr, name: std.ffi.CStr, mut value: u64) -> i32 = "FT_Property_Set";
+    fn open(library: u64, @ptr path: [u8], index: i64, mut face: u64) -> i32 = "FT_New_Face";
+    fn open_bytes(library: u64, @ptr bytes: [u8], length: i64, index: i64, mut face: u64) -> i32 = "FT_New_Memory_Face";
+    fn close(face: u64) -> i32 = "FT_Done_Face";
+    fn set_size(face: u64, width: i64, height: i64, x_dpi: u32, y_dpi: u32) -> i32 = "FT_Set_Char_Size";
+    fn select_strike(face: u64, index: i32) -> i32 = "FT_Select_Size";
+    fn load(face: u64, glyph: u32, flags: i32) -> i32 = "FT_Load_Glyph";
+    fn translate(outline: u64, x: i64, y: i64) = "FT_Outline_Translate";
+    fn render(slot: u64, mode: i32) -> i32 = "FT_Render_Glyph";
+}
+
+/// HarfBuzz: which glyphs a text is written with, and where they go.
+pub extern service Hb {
+    fn blob(@ptr path: [u8]) -> u64 = "hb_blob_create_from_file_or_fail";
+    fn blob_of(@ptr bytes: [u8], length: u32, mode: i32, user: u64, destroy: u64) -> u64 = "hb_blob_create_or_fail";
+    fn blob_length(blob: u64) -> u32 = "hb_blob_get_length";
+    fn blob_destroy(blob: u64) = "hb_blob_destroy";
+    fn face(blob: u64, index: u32) -> u64 = "hb_face_create";
+    fn face_destroy(face: u64) = "hb_face_destroy";
+    fn upem(face: u64) -> u32 = "hb_face_get_upem";
+    fn font(face: u64) -> u64 = "hb_font_create";
+    fn font_destroy(font: u64) = "hb_font_destroy";
+    fn set_instance(font: u64, instance: u32) = "hb_font_set_var_named_instance";
+    fn glyph(font: u64, c: u32, mut glyph: u32) -> i32 = "hb_font_get_nominal_glyph";
+    fn advance(font: u64, glyph: u32) -> i32 = "hb_font_get_glyph_h_advance";
+    fn buffer() -> u64 = "hb_buffer_create";
+    fn reset(buffer: u64) = "hb_buffer_clear_contents";
+    fn add(buffer: u64, @ptr text: [u8], length: i32, offset: u32, count: i32) = "hb_buffer_add_utf8";
+    fn direct(buffer: u64, direction: u32) = "hb_buffer_set_direction";
+    fn guess(buffer: u64) = "hb_buffer_guess_segment_properties";
+    fn characters() -> u64 = "hb_unicode_funcs_get_default";
+    fn script(characters: u64, c: u32) -> u32 = "hb_unicode_script";
+    fn shape(font: u64, buffer: u64, features: u64, count: u32) = "hb_shape";
+    fn infos(buffer: u64, mut count: u32) -> u64 = "hb_buffer_get_glyph_infos";
+    fn positions(buffer: u64, mut count: u32) -> u64 = "hb_buffer_get_glyph_positions";
+}
+
+pub extern service Heap {
+    fn trim(keep: u64) -> i32 = "malloc_trim";
+    fn free(address: u64) = "free";
+    fn control(option: i32, value: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+}
+
+pub bundle FontLibraries = { Bidi, Fc, Ft, Hb, Heap }
+
+/// The faces toast text is set in.
+@derive(Copy, Eq, std.Show)
+pub enum FaceKind {
+    Regular
+    Medium
+    Bold
+    Italic
+    BoldItalic
+}
+
+pub fn FaceKind.styled(kind: FaceKind, style: Style) -> FaceKind {
+    if style.bold && style.italic { return .BoldItalic }
+    if style.bold { return .Bold }
+    if style.italic { .Italic } else { kind }
+}
+
+priv fn FaceKind.slot(kind: FaceKind) -> u64 {
+    match kind {
+        .Regular => 0,
+        .Medium => 1,
+        .Bold => 2,
+        .Italic => 3,
+        .BoldItalic => 4,
+    }
+}
+
+/// Ask fontconfig for the weight and slant of a face.
+priv fn FaceKind.describe(kind: FaceKind, pattern: u64) needs { Fc } {
+    let weight: i32 = match kind {
+        .Regular | .Italic => 80,
+        .Medium => 100,
+        .Bold | .BoldItalic => 200,
+    }
+    let _ = Fc.add_integer(pattern, c"weight", weight)
+    let _ = Fc.add_integer(pattern, c"slant", if kind is .Italic | .BoldItalic { 100 } else { 0 })
+}
+
+priv const KINDS: [FaceKind; 5] = [.Regular, .Medium, .Bold, .Italic, .BoldItalic]
+
+/// A font file, and the face in it: named instances of a variable font are in the upper half. Without a path, one of `GEIST`.
+@derive(Eq, std.Show)
+priv struct FontFile {
+    path: str
+    index: i32
+}
+
+priv struct Face {
+    file: FontFile
+    /// 0 while the file is closed, like the two below.
+    ft: u64
+    hb_face: u64
+    hb_font: u64
+    /// The file itself when it came with the program, which the three above read from.
+    bytes: Vec<u8>
+    /// Of the file: another one in its place, as after an upgrade, has other glyph numbers.
+    length: u32
+    /// Per unit of the font's design grid, at a size of 1.
+    unit: f64
+    ascent: f64
+    descent: f64
+    /// Glyphs are pictures: an emoji font.
+    color: bool
+}
+
+/// A font found for characters the toast font lacks, in the weight and slant of `kind`.
+priv struct ExtraFont {
+    file: FontFile
+    kind: FaceKind
+}
+
+/// The fonts of a toast stack. fontconfig is open only while a font is looked for, since it describes every installed font in memory.
+pub struct Fonts {
+    library: u64
+    buffer: u64
+    kinds: Vec<FontFile>
+    extra: Vec<ExtraFont>
+    faces: Vec<Face>
+    /// Characters no installed font has, or no emoji font draws in color.
+    missing: Vec<u32>
+}
+
+/// The bytes of a text as C reads it.
+pub fn c_bytes(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    bytes.push(0)
+    bytes
+}
+
+pub fn peek<T: std.Copy>(address: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(address).read() }
+
+pub fn c_text(address: u64) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.new()
+    if address == 0 { return "" }
+    let at = address
+    while true {
+        let b: u8 = peek<u8>(at)
+        if b == 0 { break }
+        out.push_byte(b)
+        at += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Families for toast text, best first: Geist is the shadcn/ui typeface.
+priv const FAMILIES: [str; 9] = [
+    "Geist", "GeistMono Nerd Font Propo", "GeistMono Nerd Font", "IBM Plex Sans", "Inter", "Noto Sans", "Cantarell",
+    "DejaVu Sans", "Liberation Sans",
+]
+
+/// `HB_MEMORY_MODE_READONLY`: HarfBuzz reads the bytes where they are.
+priv const READ_ONLY: i32 = 1
+
+priv const FC_FAMILY: std.ffi.CStr = c"family"
+
+/// The font file closest to a family and face, when it is of that family.
+priv fn find_face(family: str, kind: FaceKind) -> Option<FontFile> needs { Fc, std.Unsafe } {
+    let pattern = Fc.pattern()
+    let _ = Fc.add_string(pattern, FC_FAMILY, c_bytes(family))
+    kind.describe(pattern)
+    let found = resolve_pattern(pattern)
+    Fc.destroy(pattern)
+    if found == 0 { return .None }
+    let file = font_file(found)
+    let named = false
+    let n: i32 = 0
+    let address: u64 = 0
+    while !named && Fc.get_string(found, FC_FAMILY, n, mut address) == 0 {
+        named = lower(c_text(address)) == lower(family)
+        n += 1
+    }
+    Fc.destroy(found)
+    if named { file } else { .None }
+}
+
+priv fn resolve_pattern(pattern: u64) -> u64 needs { Fc } {
+    let _ = Fc.substitute(0, pattern, 0)
+    Fc.defaults(pattern)
+    let result: i32 = 0
+    Fc.find(0, pattern, mut result)
+}
+
+priv fn font_file(pattern: u64) -> Option<FontFile> needs { Fc, std.Unsafe } {
+    let address: u64 = 0
+    let index: i32 = 0
+    if Fc.get_string(pattern, c"file", 0, mut address) != 0 { return .None }
+    let _ = Fc.get_integer(pattern, c"index", 0, mut index)
+    .Some(FontFile { path: c_text(address), index })
+}
+
+/// The user's language as fontconfig has it, such as `pt-br`.
+priv fn system_language() -> str needs { Fc, std.Unsafe } {
+    let pattern = Fc.pattern()
+    Fc.defaults(pattern)
+    let address: u64 = 0
+    let language = if Fc.get_string(pattern, c"lang", 0, mut address) == 0 { c_text(address) } else { "" }
+    Fc.destroy(pattern)
+    language
+}
+
+/// The ISO 15924 code of the script a character is from.
+priv fn script_of(c: u32) -> str needs { Hb } {
+    let tag = Hb.script(Hb.characters(), c)
+    let out = ""
+    for shift in [24u32, 16, 8, 0] { out.push_scalar((tag >> shift) & 0xff) }
+    out
+}
+
+/// A font that has the character `c`; `emoji` prefers one that draws it in color.
+priv fn find_covering(c: u32, kind: FaceKind, emoji: bool) -> Option<FontFile> needs { Fc, Hb, std.Unsafe } {
+    let pattern = Fc.pattern()
+    let set = Fc.charset()
+    let _ = Fc.charset_add(set, c)
+    let _ = Fc.add_charset(pattern, c"charset", set)
+    let families: Vec<str> = if emoji { ["emoji"] } else { families_for(script_of(c), system_language()) }
+    for family in families { let _ = Fc.add_string(pattern, FC_FAMILY, c_bytes(family)) }
+    if !emoji { kind.describe(pattern) }
+    let found = resolve_pattern(pattern)
+    Fc.charset_destroy(set)
+    Fc.destroy(pattern)
+    if found == 0 { return .None }
+    let file = font_file(found)
+    Fc.destroy(found)
+    file
+}
+
+/// Whether two files hold the same face: the instances of a variable font count as one.
+priv fn same_face(a: FontFile, b: FontFile) -> bool { a.path == b.path && (a.index & 0xffff) == (b.index & 0xffff) }
+
+/// The five faces of a family, or nothing unless it has separate bold and italic ones.
+priv fn family_faces(family: str) -> Option<Vec<FontFile>> needs { Fc, std.Unsafe } {
+    let faces: Vec<FontFile> = []
+    for kind in KINDS { faces.push(find_face(family, kind)?) }
+    if same_face(faces[0], faces[2]) || same_face(faces[0], faces[3]) { return .None }
+    .Some(faces)
+}
+
+priv fn any_faces(family: str) -> Option<Vec<FontFile>> needs { Fc, std.Unsafe } {
+    let faces: Vec<FontFile> = []
+    for kind in KINDS { faces.push(find_face(family, kind)?) }
+    .Some(faces)
+}
+
+/// The faces of a family that comes with the program. Neither has an italic.
+priv fn bundled_faces(family: str) -> Option<Vec<FontFile>> {
+    let faces: [i32; 5] = if family == "Geist" { [0, 1, 2, 0, 2] } else if family == "Geist Mono" { [3, 3, 3, 3, 3] } else { return .None }
+    let files: Vec<FontFile> = []
+    for index in faces { files.push(FontFile { path: "", index }) }
+    .Some(files)
+}
+
+/// The configured family if installed, else the first of a list with real bold and italic faces, else the Geist that comes with the program.
+pub fn Fonts.open(family: Option<str>) -> Option<Fonts>
+    needs { FontLibraries, std.sys.Stdio, std.Unsafe }
+{
+    let library: u64 = 0
+    if Ft.init(mut library) != 0 { return .None }
+    let plain: u64 = 1
+    let _ = Ft.set_property(library, c"cff", c"no-stem-darkening", mut plain)
+    let fonts = Fonts { library, buffer: Hb.buffer(), kinds: [], extra: [], faces: [], missing: [] }
+    fonts.choose(family)
+    if fonts.kinds.len() == 0 { .None } else { .Some(fonts) }
+}
+
+/// Set toast text in another family from now on.
+pub fn Fonts.choose(mut fonts: Fonts, family: Option<str>) needs { FontLibraries, std.sys.Stdio, std.Unsafe } {
+    let _ = Fc.init()
+    let chosen: Option<Vec<FontFile>> = .None
+    if family is .Some(name) {
+        chosen = any_faces(name)
+        if chosen is .None { chosen = bundled_faces(name) }
+        if chosen is .None {
+            std.sys.Stdio.eprintln("nih-notifyd: font ${quoted(name)} is not installed, using the default")
+        }
+    }
+    for name in FAMILIES {
+        if chosen is .None { chosen = family_faces(name) }
+    }
+    if chosen is .None { chosen = bundled_faces("Geist") }
+    close_fontconfig()
+    fonts.close_faces()
+    fonts.kinds = chosen ?? []
+}
+
+/// Whether a file of the toast font is gone.
+pub fn Fonts.is_outdated(fonts: Fonts) -> bool needs { std.sys.Fs } {
+    for file in fonts.kinds {
+        if file.path != "" && !(std.sys.Fs.exists(file.path) catch { std.sys.IoError { .. } => false }) { return true }
+    }
+    false
+}
+
+priv fn close_fontconfig() needs { Fc, Heap } {
+    Fc.finish()
+    let _ = Heap.trim(0)
+}
+
+/// Close every font file. Each opens again when it is needed, and keeps its number until then.
+pub fn Fonts.rest(mut fonts: Fonts) needs { Ft, Hb } {
+    for face in mut fonts.faces {
+        if face.ft != 0 { face.close() }
+    }
+}
+
+priv fn Face.close(mut face: Face) needs { Ft, Hb } {
+    Hb.font_destroy(face.hb_font)
+    Hb.face_destroy(face.hb_face)
+    let _ = Ft.close(face.ft)
+    face.ft = 0
+    face.bytes = []
+}
+
+/// Close every font file and forget the numbers of the faces.
+pub fn Fonts.close_faces(mut fonts: Fonts) needs { Ft, Hb } {
+    fonts.rest()
+    fonts.faces = []
+}
+
+/// Open a font file, unless it is open already.
+priv fn Fonts.load(mut fonts: Fonts, file: FontFile) -> Option<u64> needs { Ft, Hb, std.Unsafe } {
+    for i in 0..fonts.faces.len() {
+        if fonts.faces[i].file == file { return if fonts.wake(i) { .Some(i) } else { .None } }
+    }
+    let face = open_face(fonts.library, file)?
+    fonts.faces.push(face)
+    .Some(fonts.faces.len() - 1)
+}
+
+/// Open the file of a face again if it is closed.
+priv fn Fonts.wake(mut fonts: Fonts, index: u64) -> bool needs { Ft, Hb, std.Unsafe } {
+    if fonts.faces[index].ft != 0 { return true }
+    let file = fonts.faces[index].file.clone()
+    let face = open_face(fonts.library, file) ?? return false
+    if face.length != fonts.faces[index].length {
+        face.close()
+        return false
+    }
+    fonts.faces[index] = face
+    true
+}
+
+/// The toast font's face, or while its file cannot be read, that of the Geist that comes with the program.
+priv fn Fonts.own_face(mut fonts: Fonts, kind: FaceKind) -> Option<u64> needs { Ft, Hb, std.Unsafe } {
+    let at = kind.slot()
+    if at < fonts.kinds.len() {
+        let file = fonts.kinds[at].clone()
+        if fonts.load(file) is .Some(index) { return .Some(index) }
+    }
+    let spare = bundled_faces("Geist")?
+    fonts.load(spare[at])
+}
+
+priv fn open_face(library: u64, file: FontFile) -> Option<Face> needs { Ft, Hb, std.Unsafe } {
+    let ft: u64 = 0
+    let bytes: Vec<u8> = []
+    let blob: u64 = 0
+    if file.path == "" {
+        bytes = std.enc.base64_decode_vec(std.bytes.of_str(GEIST[file.index.to_u64()]), .Standard) catch { _ => return .None }
+        if Ft.open_bytes(library, bytes, bytes.len().to_i64(), 0, mut ft) != 0 { return .None }
+        blob = Hb.blob_of(bytes, bytes.len().to_u32(), READ_ONLY, 0, 0)
+    } else {
+        let path = c_bytes(file.path)
+        if Ft.open(library, path, file.index.to_i64(), mut ft) != 0 { return .None }
+        blob = Hb.blob(path)
+    }
+    if blob == 0 {
+        let _ = Ft.close(ft)
+        return .None
+    }
+    let length = Hb.blob_length(blob)
+    let hb_face = Hb.face(blob, if file.path == "" { 0 } else { (file.index & 0xffff).to_u32() })
+    Hb.blob_destroy(blob)
+    let hb_font = Hb.font(hb_face)
+    if file.index > 0xffff { Hb.set_instance(hb_font, ((file.index >> 16) - 1).to_u32()) }
+    let unit = 1.0 / Hb.upem(hb_face).to_f64()
+    let color = (peek<i64>(ft + 16) & 0x4000) != 0
+    let units = peek<u16>(ft + 136)
+    let metric = if units > 0 { 1.0 / units.to_f64() } else { unit }
+    let ascent = peek<i16>(ft + 138).to_f64() * metric
+    let descent = 0.0 - peek<i16>(ft + 140).to_f64() * metric
+    .Some(Face { file: file.clone(), ft, hb_face, hb_font, bytes: move bytes, length, unit, ascent, descent, color })
+}
+
+priv fn Face.has(face: Face, c: u32) -> bool needs { Hb } {
+    let glyph: u32 = 0
+    Hb.glyph(face.hb_font, c, mut glyph) != 0
+}
+
+/// Characters that need no glyph of their own.
+priv fn is_invisible(c: u32) -> bool {
+    c < 0x20 || c == 0xAD || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F) || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF
+        || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// The open face to set a run of joined characters in: the toast font, else one that has it.
+priv fn Fonts.face_for(mut fonts: Fonts, cluster: str, kind: FaceKind) -> Option<u64>
+    needs { FontLibraries, std.Unsafe }
+{
+    let own = fonts.own_face(kind)?
+    let lead: u32 = 0
+    let pictured = false
+    let covered = true
+    for c: u32 in cluster.chars() {
+        if c == 0xFE0F { pictured = true }
+        if is_invisible(c) { continue }
+        if lead == 0 { lead = c }
+        if !fonts.faces[own].has(c) { covered = false }
+    }
+    if covered && !pictured { return .Some(own) }
+    let emoji = pictured || lead >= 0x1F000
+    if fonts.extra_face(lead, kind, emoji) is .Some(index) { return .Some(index) }
+    if !fonts.missing.contains(lead) {
+        let _ = Fc.init()
+        let found = find_covering(lead, kind, emoji)
+        close_fontconfig()
+        if found is .Some(file) && fonts.load(file) is .Some(index) && fonts.faces[index].has(lead) {
+            fonts.extra.push(ExtraFont { file: file.clone(), kind })
+            if !emoji || fonts.faces[index].color { return .Some(index) }
+        }
+        fonts.missing.push(lead)
+    }
+    if covered { return .Some(own) }
+    .Some(fonts.extra_face(lead, kind, false) ?? own)
+}
+
+/// A font found before that has the character `c`.
+priv fn Fonts.extra_face(mut fonts: Fonts, c: u32, kind: FaceKind, emoji: bool) -> Option<u64>
+    needs { Ft, Hb, std.Unsafe }
+{
+    for i in 0..fonts.extra.len() {
+        let own_kind = fonts.extra[i].kind == kind
+        if !emoji && !own_kind { continue }
+        let file = fonts.extra[i].file.clone()
+        let index = fonts.load(file) ?? continue
+        if fonts.faces[index].has(c) && (!emoji || fonts.faces[index].color) { return .Some(index) }
+    }
+    .None
+}
+
+/// Width of one character on its own.
+pub fn Fonts.char_width(mut fonts: Fonts, c: u32, kind: FaceKind, size: f64) -> f64
+    needs { FontLibraries, std.Unsafe }
+{
+    let text = ""
+    text.push_scalar(c)
+    if is_invisible(c) { return 0.0 }
+    let index = fonts.face_for(text, kind) ?? return 0.0
+    let glyph: u32 = 0
+    let _ = Hb.glyph(fonts.faces[index].hb_font, c, mut glyph)
+    Hb.advance(fonts.faces[index].hb_font, glyph).to_f64() * fonts.faces[index].unit * size
+}
+
+/// A glyph placed on a line of text.
+@derive(Copy)
+pub struct Glyph {
+    pub face: u64
+    pub id: u32
+    /// Where its characters start in the text.
+    pub index: u64
+    /// From the start of the line, and up from the baseline.
+    pub x: f64
+    pub y: f64
+    /// To the next glyph.
+    pub advance: f64
+    /// Of the drawing from where the glyph starts.
+    pub offset: f64
+    /// Odd in a part that runs right to left.
+    pub level: u8
+}
+
+/// A line of text before it is wrapped, in reading order.
+pub struct ShapedLine {
+    pub glyphs: Vec<Glyph>
+    pub width: f64
+    pub ascent: f64
+    pub descent: f64
+}
+
+/// Turn one line of `text` into glyphs. Words are shaped one at a time.
+pub fn Fonts.shape(mut fonts: Fonts, text: str, line: Range, styles: Vec<StyleRun>, base: FaceKind, size: f64) -> ShapedLine
+    needs { FontLibraries, std.Unsafe }
+{
+    let out = ShapedLine { glyphs: [], width: 0.0, ascent: 0.0, descent: 0.0 }
+    let breaks = line_breaks(text[line.start..line.end])
+    let levels = direction_levels(text[line.start..line.end])
+    let bytes: [u8] = text
+    let next_break: u64 = 0
+    let start = line.start
+    let start_face: u64 = 0
+    let start_level: u8 = 0
+    let at = line.start
+    while at < line.end {
+        let end = std.num.min(std.text.next_grapheme(text, at), line.end)
+        while next_break < breaks.len() && breaks[next_break] + line.start < at { next_break += 1 }
+        let kind = base.styled(style_at(styles, at))
+        let face = fonts.face_for(text[at..end].clone(), kind) ?? return out
+        let breaks_here = next_break < breaks.len() && breaks[next_break] + line.start == at
+        let beside_space = at > line.start && (bytes[at] == ' ' || bytes[at - 1] == ' ')
+        let level: u8 = if levels.len() > 0 { levels[at - line.start] } else { 0 }
+        if at > start && (breaks_here || beside_space || face != start_face || level != start_level) {
+            fonts.shape_word(text, Range { start, end: at }, start_face, start_level, size, mut out)
+            start = at
+        }
+        if at == start {
+            start_face = face
+            start_level = level
+        }
+        at = end
+    }
+    if start < line.end { fonts.shape_word(text, Range { start, end: line.end }, start_face, start_level, size, mut out) }
+    if out.glyphs.len() == 0 {
+        let own = fonts.own_face(base) ?? return out
+        out.ascent = fonts.faces[own].ascent * size
+        out.descent = fonts.faces[own].descent * size
+    }
+    out
+}
+
+pub fn style_at(styles: Vec<StyleRun>, at: u64) -> Style {
+    for run in styles {
+        if run.range.contains(at) { return run.style }
+    }
+    Style.default()
+}
+
+priv fn Fonts.shape_word(
+    mut fonts: Fonts, text: str, word: Range, index: u64, level: u8, size: f64, mut line: ShapedLine,
+)
+    needs { Hb, std.Unsafe }
+{
+    if index >= fonts.faces.len() { return }
+    let font = fonts.faces[index].hb_font
+    let scale = fonts.faces[index].unit * size
+    let leftwards = level % 2 == 1
+    Hb.reset(fonts.buffer)
+    Hb.add(fonts.buffer, text, text.len().to_i32(), word.start.to_u32(), (word.end - word.start).to_i32())
+    Hb.direct(fonts.buffer, if leftwards { 5 } else { 4 })
+    Hb.guess(fonts.buffer)
+    Hb.shape(font, fonts.buffer, 0, 0)
+    let count: u32 = 0
+    let infos = Hb.infos(fonts.buffer, mut count)
+    let positions = Hb.positions(fonts.buffer, mut count)
+    for n in 0..count.to_u64() {
+        let i = if leftwards { count.to_u64() - 1 - n } else { n }
+        let info = infos + i * 20
+        let position = positions + i * 20
+        let advance = peek<i32>(position).to_f64() * scale
+        let offset = peek<i32>(position + 8).to_f64() * scale
+        line.glyphs.push(Glyph {
+            face: index,
+            id: peek<u32>(info),
+            index: peek<u32>(info + 8).to_u64(),
+            x: line.width + offset,
+            y: peek<i32>(position + 12).to_f64() * scale,
+            advance,
+            offset,
+            level,
+        })
+        line.width += advance
+    }
+    line.ascent = std.f64.max(line.ascent, fonts.faces[index].ascent * size)
+    line.descent = std.f64.max(line.descent, fonts.faces[index].descent * size)
+}
+
+/// The picture of a glyph: coverage, one byte a pixel, or premultiplied BGRA for color glyphs.
+pub struct GlyphImage {
+    /// From the glyph's origin to the left edge, and up to the top edge.
+    pub left: i64
+    pub top: i64
+    pub width: u64
+    pub height: u64
+    pub color: bool
+    pub data: Vec<u8>
+}
+
+/// Draw a glyph moved right by `quarter` quarters of a pixel.
+pub fn Fonts.glyph_image(mut fonts: Fonts, glyph: Glyph, size: f64, quarter: i64) -> Option<GlyphImage>
+    needs { Ft, Hb, std.Unsafe }
+{
+    if !fonts.wake(glyph.face) { return .None }
+    let ft = fonts.faces[glyph.face].ft
+    if fonts.faces[glyph.face].color && peek<i32>(ft + 56) > 0 { return strike_image(ft, glyph.id, size) }
+    if Ft.set_size(ft, 0, (size * 64.0 + 0.5).to_i64(), 72, 72) != 0 { return .None }
+    if Ft.load(ft, glyph.id, 0x100000 | 8) != 0 { return .None }
+    let slot = peek<u64>(ft + 152)
+    if quarter != 0 { Ft.translate(slot + 200, quarter * 16, 0) }
+    if Ft.render(slot, 0) != 0 { return .None }
+    slot_image(slot)
+}
+
+priv fn slot_image(slot: u64) -> Option<GlyphImage> needs { std.Unsafe } {
+    let height = peek<u32>(slot + 152).to_u64()
+    let width = peek<u32>(slot + 156).to_u64()
+    let pitch = peek<i32>(slot + 160)
+    let pixels = peek<u64>(slot + 168)
+    let color = peek<u8>(slot + 178) == 7
+    if width == 0 || height == 0 || pitch <= 0 || pixels == 0 { return .None }
+    let row = if color { width * 4 } else { width }
+    let data: Vec<u8> = Vec.with_capacity(row * height)
+    for y in 0..height {
+        for x in 0..row { data.push(peek<u8>(pixels + y * pitch.to_u64() + x)) }
+    }
+    let left = peek<i32>(slot + 192).to_i64()
+    let top = peek<i32>(slot + 196).to_i64()
+    .Some(GlyphImage { left, top, width, height, color, data })
+}
+
+/// The smallest picture an emoji font has that is large enough, scaled to `size`.
+priv fn strike_image(ft: u64, glyph: u32, size: f64) -> Option<GlyphImage> needs { Ft, std.Unsafe } {
+    let strikes = peek<u64>(ft + 64)
+    let best: i32 = 0
+    let best_size = 0.0
+    for i in 0..peek<i32>(ft + 56).to_u64() {
+        let height = peek<i64>(strikes + i * 32 + 24).to_f64() / 64.0
+        let better = if best_size < size { height > best_size } else { height >= size && height < best_size }
+        if better {
+            best = i.to_i32()
+            best_size = height
+        }
+    }
+    if best_size <= 0.0 || Ft.select_strike(ft, best) != 0 || Ft.load(ft, glyph, 0x100000) != 0 { return .None }
+    let slot = peek<u64>(ft + 152)
+    if peek<u32>(slot + 144) != 0x62697473 && Ft.render(slot, 0) != 0 { return .None }
+    let image = slot_image(slot)?
+    if !image.color { return .Some(image) }
+    let scale = size / best_size
+    let width = std.num.max((image.width.to_f64() * scale).to_u64(), 1)
+    let height = std.num.max((image.height.to_f64() * scale).to_u64(), 1)
+    .Some(GlyphImage {
+        left: (image.left.to_f64() * scale).to_i64(),
+        top: (image.top.to_f64() * scale).to_i64(),
+        width,
+        height,
+        color: true,
+        data: resampled(image.data, image.width, image.height, width, height),
+    })
+}
+
+/// Scale a premultiplied BGRA picture with the Mitchell filter.
+pub fn resampled(source: Vec<u8>, width: u64, height: u64, new_width: u64, new_height: u64) -> Vec<u8> {
+    let across = resample_columns(source, width, height, new_width)
+    resample_columns(across, height, new_width, new_height)
+}
+
+/// Scale the rows of a picture to `new_width` and swap rows with columns: done twice, it scales both ways and turns the picture back.
+priv fn resample_columns(source: Vec<u8>, width: u64, height: u64, new_width: u64) -> Vec<u8> {
+    let ratio = width.to_f64() / new_width.to_f64()
+    let spread = std.f64.max(ratio, 1.0)
+    let out: Vec<u8> = Vec.with_capacity(new_width * height * 4)
+    for column in 0..new_width {
+        let center = (column.to_f64() + 0.5) * ratio
+        let first = std.f64.max((center - 2.0 * spread).floor(), 0.0).to_u64()
+        let last = std.num.min((center + 2.0 * spread).ceil().to_u64(), width)
+        let weights: Vec<f64> = []
+        let total: f64 = 0.0
+        for x in first..last {
+            let weight = mitchell((x.to_f64() - center + 0.5) / spread)
+            weights.push(weight)
+            total += weight
+        }
+        for y in 0..height {
+            for c in 0..4 {
+                let sum: f64 = 0.0
+                for x in first..last { sum += source[(y * width + x) * 4 + c].to_f64() * weights[x - first] }
+                out.push(std.f64.clamp(sum / total, 0.0, 255.0).to_u8())
+            }
+        }
+    }
+    out
+}
+
+priv fn mitchell(at: f64) -> f64 {
+    let x = at.abs()
+    if x < 1.0 { return (7.0 * x * x * x - 12.0 * x * x + 16.0 / 3.0) / 6.0 }
+    if x < 2.0 { (-7.0 / 3.0 * x * x * x + 12.0 * x * x - 20.0 * x + 32.0 / 3.0) / 6.0 } else { 0.0 }
+}
+
+/// Whether a face's glyphs bring their own colors.
+pub fn Fonts.is_color(fonts: Fonts, face: u64) -> bool { fonts.faces[face].color }

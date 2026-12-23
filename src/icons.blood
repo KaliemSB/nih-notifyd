@@ -1,0 +1,209 @@
+namespace nih.notifyd
+
+/// Pixel size asked of an icon theme: what a toast shows, doubled for dense screens.
+priv const THEMED_ICON_SIZE: i64 = 96
+
+/// Icon themes searched when the desktop's own lacks an icon.
+priv const FALLBACK_THEMES: [str; 3] = ["hicolor", "Adwaita", "AdwaitaLegacy"]
+
+/// Where icon themes and loose icons are looked for.
+pub struct IconThemes {
+    /// Directories holding themes, in order of preference.
+    bases: Vec<str>
+    themes: Vec<str>
+}
+
+/// One directory of a theme, from its `index.theme`.
+priv struct IconDirectory {
+    name: str
+    size: i64
+    scale: i64
+    least: i64
+    most: i64
+    threshold: i64
+    kind: str
+}
+
+/// No icon has a name.
+pub fn IconThemes.none() -> IconThemes { IconThemes { bases: [], themes: [] } }
+
+/// The system's icon themes, the desktop's own first.
+pub fn IconThemes.system() -> IconThemes needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let own = desktop_theme()
+    let shared = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    if shared.len() == 0 { shared = "/usr/local/share:/usr/share" }
+    let bases: Vec<str> = []
+    for dir in shared.split(":") {
+        if dir.len() > 0 { bases.push(dir.clone()) }
+    }
+    let home = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    bases.push(if home.len() > 0 { home } else { expand_home("~/.local/share") })
+    IconThemes.in_directories(bases, expand_home("~/.icons"), own)
+}
+
+/// Icon themes under data directories and one more directory of themes.
+pub fn IconThemes.in_directories(data: Vec<str>, extra: str, own: Option<str>) -> IconThemes needs { std.sys.Fs } {
+    let bases: Vec<str> = []
+    for dir in data {
+        for kind in ["icons", "pixmaps"] {
+            let base = "$dir/$kind"
+            if is_present(base) { bases.push(base) }
+        }
+    }
+    if is_present(extra) { bases.push(extra.clone()) }
+    let themes: Vec<str> = []
+    if own is .Some(name) { themes.push(name.clone()) }
+    for name in FALLBACK_THEMES {
+        if !themes.contains(name) { themes.push(name.clone()) }
+    }
+    IconThemes { bases, themes }
+}
+
+/// The icon theme set in the desktop's settings.
+priv fn desktop_theme() -> Option<str> needs { std.sys.Process } {
+    let asked = std.sys.argv_command(["gsettings", "get", "org.gnome.desktop.interface", "icon-theme"])
+    let answer = std.sys.Process.run(asked) catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    let name = answer.stdout.trim().trim_matches("'")
+    if name.len() == 0 || name.contains("/") { .None } else { .Some(name.clone()) }
+}
+
+priv fn is_present(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// The file of an icon, by name.
+pub fn IconThemes.find(themes: IconThemes, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.len() == 0 || name.contains("/") || themes.themes.len() == 0 { return .None }
+    for theme in themes.themes {
+        if themes.find_in(theme, name, true) is .Some(path) { return .Some(path) }
+    }
+    for base in themes.bases {
+        if icon_file(base, name) is .Some(path) { return .Some(path) }
+    }
+    icon_file("/usr/share/pixmaps", name)
+}
+
+/// The file of an icon in one theme or, with `inherited`, in one it builds on.
+priv fn IconThemes.find_in(themes: IconThemes, theme: str, name: str, inherited: bool) -> Option<str>
+    needs { std.sys.Fs }
+{
+    let index: Option<str> = .None
+    let places: Vec<str> = []
+    for base in themes.bases {
+        let place = "$base/$theme"
+        if !is_present(place) { continue }
+        if index is .None {
+            index = .Some(std.sys.Fs.read_text("$place/index.theme") catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            })
+        }
+        places.push(place)
+    }
+    let text = index ?? return .None
+    let directories = by_fit(icon_directories(text))
+    for place in places {
+        for directory in directories {
+            if icon_file("$place/${directory.name}", name) is .Some(path) { return .Some(path) }
+        }
+    }
+    if !inherited { return .None }
+    for parent in parents_of(text) {
+        if themes.find_in(parent, name, false) is .Some(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn icon_file(directory: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    for ending in ["png", "svg"] {
+        let path = "$directory/$name.$ending"
+        if is_present(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn IconDirectory.fits(d: IconDirectory) -> bool {
+    if d.scale != 1 { return false }
+    match d.kind {
+        "Fixed" => d.size == THEMED_ICON_SIZE,
+        "Scalable" => d.least <= THEMED_ICON_SIZE && THEMED_ICON_SIZE <= d.most,
+        _ => (d.size - THEMED_ICON_SIZE).abs() <= d.threshold,
+    }
+}
+
+/// How far the sizes a directory is meant for are from the one wanted.
+priv fn IconDirectory.distance(d: IconDirectory) -> i64 {
+    if d.kind == "Fixed" { return (d.size * d.scale - THEMED_ICON_SIZE).abs() }
+    let slack = if d.kind == "Scalable" { 0 } else { d.threshold }
+    let least = (d.least - slack) * d.scale
+    let most = (d.most + slack) * d.scale
+    std.num.max(std.num.max(least - THEMED_ICON_SIZE, THEMED_ICON_SIZE - most), 0)
+}
+
+/// The directories of a theme, those made for the wanted size first, then the nearest.
+priv fn by_fit(move directories: Vec<IconDirectory>) -> Vec<IconDirectory> {
+    directories.sort_by_key { d => if d.fits() { -1 } else { d.distance() } }
+    directories
+}
+
+priv fn icon_directories(index: str) -> Vec<IconDirectory> {
+    let out: Vec<IconDirectory> = []
+    let current = IconDirectory.named("")
+    for line in index.split("\n") {
+        let text = line.trim()
+        if text.starts_with("[") && text.ends_with("]") {
+            current.settle(mut out)
+            current = IconDirectory.named(text[1..text.len() - 1].clone())
+            continue
+        }
+        let equals = text.find("=") ?? continue
+        let value = text[equals + 1..].trim()
+        match text[0..equals].trim() {
+            "Size" => { current.size = whole(value) ?? 0 }
+            "Scale" => { current.scale = whole(value) ?? 1 }
+            "MinSize" => { current.least = whole(value) ?? 0 }
+            "MaxSize" => { current.most = whole(value) ?? 0 }
+            "Threshold" => { current.threshold = whole(value) ?? 2 }
+            "Type" => { current.kind = value.clone() }
+            _ => {}
+        }
+    }
+    current.settle(mut out)
+    out
+}
+
+priv fn IconDirectory.named(name: str) -> IconDirectory {
+    IconDirectory { name: name.clone(), size: 0, scale: 1, least: 0, most: 0, threshold: 2, kind: "Threshold" }
+}
+
+/// Add a directory that was read to the end, if it is one that holds icons.
+priv fn IconDirectory.settle(d: IconDirectory, mut out: Vec<IconDirectory>) {
+    if d.size <= 0 || d.name == "Icon Theme" { return }
+    let settled = d.clone()
+    if settled.least == 0 { settled.least = d.size }
+    if settled.most == 0 { settled.most = d.size }
+    out.push(settled)
+}
+
+priv fn whole(text: str) -> Option<i64> {
+    let value = number(text) ?? return .None
+    if value.abs() > 100000.0 || value.floor() != value { .None } else { .Some(value.to_i64()) }
+}
+
+priv fn parents_of(index: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in index.split("\n") {
+        let text = line.trim()
+        if !text.starts_with("Inherits") { continue }
+        let equals = text.find("=") ?? continue
+        for name in text[equals + 1..].clone().split(",") {
+            let parent = name.trim()
+            if parent.len() > 0 && parent != "hicolor" && !parent.contains("/") { out.push(parent.clone()) }
+        }
+        break
+    }
+    out
+}

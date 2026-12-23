@@ -1,0 +1,33 @@
+namespace nih.notifyd
+
+test "a script gets the fields as arguments and in its environment" {
+    provide { std.sys.Fs.Empty } {
+        let request = Request {
+            app_name: "Mail", app_icon: "mail", summary: "New \"one\"", body: "<b>two</b>\nlines", actions: [],
+            hints: [Hint { name: "value", value: .Signed { v: 40 } }, Hint { name: "category", value: .Text { v: "email" } }],
+            expire_timeout: 2500,
+        }
+        let n = Incoming.from_request(7, request, 0).present(Config.default())
+        let words = script_words("/bin/hook", n)
+        let split: u64 = 11
+        assert words[split] == "--"
+        assert words.contains("NIH_NOTIFYD_ID=7")
+        assert words.contains("NIH_NOTIFYD_PROGRESS=40")
+        assert words.contains("NIH_NOTIFYD_CATEGORY=email")
+        assert words.contains("NIH_NOTIFYD_STACK_TAG=")
+        assert words.contains("NIH_NOTIFYD_TIMEOUT=2500")
+        let after = words[split + 1..].clone()
+        assert after == ["/bin/hook", "Mail", "New \"one\"", "two\nlines", "mail", "normal"]
+    }
+}
+
+test "every sample shows something" {
+    provide { std.sys.Fs.Empty } {
+        for incoming in samples() {
+            let n = incoming.clone().present(Config.default())
+            assert n.summary != ""
+            assert n.timeout == .Never
+        }
+        assert samples().len() == 5
+    }
+}

@@ -1,0 +1,232 @@
+namespace nih.notifyd
+
+priv fn from_text(text: str, path: str) -> Option<Source> { .Some(Source { text: text.clone(), path: path.clone() }) }
+
+priv fn loaded(text: str) -> Config fails { Mistake } {
+    provide { std.sys.Fs.Empty, std.sys.Env.Test } { Config.from_sources(.None, from_text(text, ""))? }
+}
+
+priv fn refused_pair(shared: str, own: str) -> str {
+    provide { std.sys.Fs.Empty, std.sys.Env.Test } {
+        let sources = (from_text(shared, "nih/config.toml"), from_text(own, "nih/notifyd/config.toml"))
+        let _ = Config.from_sources(sources.0, sources.1) catch { Mistake { msg } => return msg }
+        "accepted"
+    }
+}
+
+priv fn refused(text: str) -> str {
+    provide { std.sys.Fs.Empty, std.sys.Env.Test } {
+        let _ = Config.from_sources(.None, from_text(text, "")) catch { Mistake { msg } => return msg }
+        "accepted"
+    }
+}
+
+priv fn shown_with(config: Config, hints: Vec<Hint>, expire_timeout: i32) -> Notification {
+    provide { std.sys.Fs.Empty } { incoming([], hints, expire_timeout).present(config) }
+}
+
+priv fn hex(text: str) -> Rgba { parse_color(text) ?? Rgba.default() }
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    bytes
+}
+
+test "an empty file gives the defaults" {
+    let config = loaded("")?
+    assert config.corner == .BottomRight
+    assert config.margin == Insets.uniform(16.0)
+    assert config.theme == Theme.neutral(true)
+    assert config.history_length == 20
+    assert config.sticky_history
+    assert config.title_format == "%s"
+    assert config.body_format == "%b"
+    assert config.rules.len() == 0
+}
+
+test "general settings are read" {
+    let config = loaded("corner = \"top-left\"\nmargin = [8, 24]\ntheme = \"light\"\nfont = \"Inter\"\nhistory_length = 5\nsticky_history = false\nbody_format = \"<i>%a</i>\\n%b\"\n")?
+    assert config.corner == .TopLeft
+    assert config.margin == Insets { top: 8.0, right: 24.0, bottom: 8.0, left: 24.0 }
+    assert config.theme == Theme.neutral(false)
+    assert config.font == .Some("Inter")
+    assert config.history_length == 5
+    assert !config.sticky_history
+    assert config.body_format == "<i>%a</i>\n%b"
+}
+
+test "the theme file and colors change the theme" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/etc/nih")?
+        std.sys.Fs.write("/etc/nih/mocha.css", bytes_of("--popover: 240 21.05% 14.90%; /* base */\n"))?
+        std.sys.Fs.write("/etc/nih/broken.css", bytes_of("\n--border: nope;"))?
+        let path = "/etc/nih/config.toml"
+        let themed = Config.from_sources(.None, from_text("theme_file = \"mocha.css\"", path))?
+        assert themed.theme.popover == hex("#1e1e2e")
+        let both = "theme_file = \"mocha.css\"\n[colors]\npopover = \"oklch(0.205 0 0)\""
+        assert Config.from_sources(.None, from_text(both, path))?.theme.popover == Theme.neutral(true).popover
+
+        let broken = ""
+        let _ = Config.from_sources(.None, from_text("theme_file = \"broken.css\"", path)) catch {
+            Mistake { msg } => {
+                broken = msg
+                Config.default()
+            }
+        }
+        assert broken == "/etc/nih/config.toml: theme_file: /etc/nih/broken.css: line 2: \"nope\" is not a CSS color"
+        let missing = ""
+        let _ = Config.from_sources(.None, from_text("theme_file = \"missing.css\"", path)) catch {
+            Mistake { msg } => {
+                missing = msg
+                Config.default()
+            }
+        }
+        assert missing.starts_with("/etc/nih/config.toml: theme_file: /etc/nih/missing.css: ")
+    }
+    assert refused("[colors]\nborder = \"nope\"").starts_with("colors.border: ")
+}
+
+test "paths start from the home directory or the configuration's" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        assert own_config_path() == "/home/ada/.config/nih/notifyd/config.toml"
+        assert resolve_path("~/a.css", "/etc/nih/config.toml") == "/home/ada/a.css"
+        assert resolve_path("a.css", "/etc/nih/config.toml") == "/etc/nih/a.css"
+        assert resolve_path("a.css", "config.toml") == "a.css"
+        assert resolve_path("/a.css", "/etc/nih/config.toml") == "/a.css"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        assert shared_config_path() == "/cfg/nih/config.toml"
+    }
+}
+
+test "the shared file sets the look and the daemon's file overrides it" {
+    let shared = "theme = \"light\"\nfont = \"Inter\"\n[colors]\nprimary = \"#f5c2e7\"\nradius = \"4px\""
+    provide { std.sys.Fs.Empty, std.sys.Env.Test } {
+        let look = Config.from_sources(from_text(shared, "a"), from_text("corner = \"bottom-right\"", "b"))?
+        assert look.theme == Theme { primary: hex("#f5c2e7"), radius: 4.0, ..Theme.neutral(false) }
+        assert look.font == .Some("Inter")
+        let own = "theme = \"dark\"\nfont = \"Geist\"\n[colors]\nradius = \"0\""
+        let both = Config.from_sources(from_text(shared, "a"), from_text(own, "b"))?
+        assert both.theme == Theme { primary: hex("#f5c2e7"), radius: 0.0, ..Theme.neutral(true) }
+        assert both.font == .Some("Geist")
+    }
+    assert refused_pair("corner = \"top-left\"", "").starts_with("nih/config.toml: TOML parse error at line 1, column 1")
+    assert refused_pair("theme = \"sepia\"", "").starts_with("nih/config.toml: theme: ")
+    assert refused_pair("", "corner = \"middle\"").starts_with("nih/notifyd/config.toml: corner: ")
+    assert refused_pair("[colors]\nnot-used-here = \"#000\"", "") == "accepted"
+    assert refused_pair("[colors]\nnot-used-here = \"no\"", "").starts_with("nih/config.toml: colors.not-used-here: ")
+    assert refused_pair("", "[colors]\nnot-used-here = \"#000\"").contains("not a variable a toast uses")
+}
+
+test "the margin takes a number, a string or a list" {
+    assert loaded("margin = 4")?.margin == Insets.uniform(4.0)
+    assert loaded("margin = \"4 8\"")?.margin == Insets { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 }
+    assert loaded("margin = [1, 2, 3, 4]")?.margin == Insets { top: 1.0, right: 2.0, bottom: 3.0, left: 4.0 }
+    assert refused("margin = [1, 2, 3, 4, 5]").starts_with("margin:")
+    assert refused("margin = -1").starts_with("margin:")
+}
+
+test "mistakes are reported with where they are" {
+    assert refused("corner = \"middle\"").starts_with("corner:")
+    assert refused("theme = \"sepia\"") == "theme: unknown theme \"sepia\", expected dark or light"
+    assert refused("colour = 1").contains("unknown field")
+    assert refused("[[rule]]\nappname = \"x\"") == "rule 1: every rule needs a name"
+    assert refused("[[rule]]\nname = \"a\"\n[[rule]]\nname = \"a\"").contains("another rule")
+    assert refused("[[rule]]\nname = \"a\"\nbackground = \"rouge\"") == "rule \"a\": background: \"rouge\" is not a CSS color"
+    assert refused("[[rule]]\nname = \"a\"\ntimeout = -1").starts_with("rule \"a\": timeout:")
+    assert refused("[[rule]]\nname = \"a\"\ntimeout = nan").starts_with("rule \"a\": timeout:")
+    assert refused("[[rule]]\nname = \"a\"\ntype = \"shiny\"").starts_with("rule \"a\": type:")
+    assert refused("[[rule]]\nname = \"a\"\nmsg_urgency = \"high\"").starts_with("rule \"a\": msg_urgency:")
+    assert refused("[[rule]]\nname = \"a\"\noverride_pause_level = 300") == "rule \"a\": override_pause_level: expected 0 to 100"
+    assert refused("[urgency.low]\nappname = \"x\"").starts_with("urgency.low:")
+    assert refused("[urgency.low]\nurgency = \"critical\"").starts_with("urgency.low:")
+    assert refused("regex = true\n[[rule]]\nname = \"a\"\nappname = \"(\"").starts_with("rule \"a\": appname:")
+}
+
+test "mistakes of form are shown in their line" {
+    assert refused("# c\n\ntheme = 5") == "TOML parse error at line 3, column 9\n  |\n3 | theme = 5\n  |         ^\ninvalid type: integer `5`, expected a string\n"
+    assert refused("history_length = -3") == "TOML parse error at line 1, column 18\n  |\n1 | history_length = -3\n  |                  ^^\ninvalid value: integer `-3`, expected usize\n"
+    assert refused("[urgency.lo]\ntimeout = 1") == "TOML parse error at line 1, column 10\n  |\n1 | [urgency.lo]\n  |          ^^\nunknown field `lo`, expected one of `low`, `normal`, `critical`\n"
+    assert refused("[rule]\nname = \"a\"") == "TOML parse error at line 1, column 1\n  |\n1 | [rule]\n  | ^^^^^^\ninvalid type: map, expected a sequence\n"
+    assert refused("font = {a=1}").contains("1 | font = {a=1}\n  |        ^^^^^\ninvalid type: map, expected a string")
+    assert refused("urgency.low = { foo = 1 }").contains("column 17\n")
+    assert refused("rule = [{ name = \"a\" }, { name = 3 }]").contains("column 34\n")
+    assert refused("\n\n\n\n\n\n\n\n\n[[rule]]\nname = \"a\"\n[[rule]]\nname = 3").contains("line 13, column 8\n   |\n13 | name = 3\n   |        ^\n")
+    assert refused("theme = \"dark").starts_with("TOML parse error at line 1, column ")
+}
+
+test "urgency sections set the starting point" {
+    let config = loaded("[urgency.low]\ntimeout = 2.5\n[urgency.critical]\ntimeout = 30\nbackground = \"#450a0a\"")?
+    assert shown_with(config, [hint("urgency", .Byte(0))], -1).timeout == .After(2500000000)
+    let critical = shown_with(config, [hint("urgency", .Byte(2))], -1)
+    assert critical.timeout == .After(30000000000)
+    assert critical.colors.background == .Some(hex("#450a0a"))
+    assert shown_with(config, [hint("urgency", .Byte(0))], 9000).timeout == .After(9000000000)
+}
+
+test "matching rules apply in order over the urgency settings" {
+    let config = loaded("[urgency.normal]\ntimeout = 4\nframe_color = \"#111111\"\n[[rule]]\nname = \"all from app\"\nappname = \"app\"\ntimeout = 8\ntype = \"success\"\nset_stack_tag = \"one\"\n[[rule]]\nname = \"titled\"\nsummary = \"Tit*\"\noverride_timeout = 0\nhistory_ignore = true\n[[rule]]\nname = \"someone else\"\nappname = \"other\"\nskip_display = true\n")?
+    let n = shown_with(config, [], 1500)
+    assert n.timeout == .Never
+    assert n.kind == .Some(.Success)
+    assert n.stack_tag == .Some(StackTag { app_name: "app", tag: "one" })
+    assert n.colors.frame == .Some(hex("#111111"))
+    assert n.history_ignore
+    assert !n.skip_display
+}
+
+test "a rule changing the urgency brings that urgency's settings" {
+    let config = loaded("[urgency.critical]\nbackground = \"#450a0a\"\n[[rule]]\nname = \"escalate\"\nsummary = \"Title\"\nurgency = \"critical\"")?
+    let n = shown_with(config, [], -1)
+    assert n.urgency == .Critical
+    assert n.colors.background == .Some(hex("#450a0a"))
+    assert n.timeout == .Never
+    assert n.kind == .Some(.Error)
+}
+
+test "disabled rules are skipped until enabled" {
+    let config = loaded("[[rule]]\nname = \"mute\"\nappname = \"app\"\nskip_display = true\nenabled = false")?
+    assert !shown_with(config, [], -1).skip_display
+    assert config.set_rule_enabled("mute", .None) == .Some(true)
+    assert shown_with(config, [], -1).skip_display
+    assert config.set_rule_enabled("mute", .Some(false)) == .Some(false)
+    assert config.set_rule_enabled("missing", .None) == .None
+}
+
+test "formats shape the title and body" {
+    let config = loaded("title_format = \"%a: %s\"\nbody_format = \"<i>%a</i> says %b\"")?
+    let n = shown_with(config, [], -1)
+    assert n.summary == "app: Title"
+    assert n.body.text == "app says Body"
+    assert n.body.styles.len() == 2
+}
+
+test "icons can be replaced or defaulted" {
+    let replaced = loaded("[[rule]]\nname = \"r\"\nnew_icon = \"/icon.png\"")?
+    let defaulted = loaded("[[rule]]\nname = \"r\"\ndefault_icon = \"/icon.png\"")?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/icon.png", [1u8])?
+        let n = incoming([], [], -1).present(replaced)
+        assert n.image == .Some(Image.File { path: "/icon.png" })
+        assert n.icon == "/icon.png"
+        assert incoming([], [], -1).present(defaulted).image == .Some(Image.File { path: "/icon.png" })
+    }
+}
+
+test "the idle threshold is seconds, or off" {
+    assert loaded("")?.idle_threshold == .After(120000000000)
+    assert loaded("idle_threshold = 30")?.idle_threshold == .After(30000000000)
+    assert loaded("idle_threshold = 0")?.idle_threshold == .Never
+    assert refused("idle_threshold = -1") == "idle_threshold: expected seconds, 0 or more"
+}
+
+test "fullscreen comes from the urgency and rules" {
+    let config = loaded("[urgency.normal]\nfullscreen = \"delay\"\n[[rule]]\nname = \"games\"\nappname = \"app\"\nfullscreen = \"pushback\"")?
+    assert shown_with(config, [], -1).fullscreen == .Pushback
+    let _ = config.set_rule_enabled("games", .Some(false))
+    assert shown_with(config, [], -1).fullscreen == .Delay
+    assert shown_with(Config.default(), [], -1).fullscreen == .Show
+    assert refused("[[rule]]\nname = \"r\"\nfullscreen = \"hide\"").contains("expected show, delay or pushback")
+}

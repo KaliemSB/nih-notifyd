@@ -1,0 +1,436 @@
+namespace nih.notifyd
+
+/// The daemon's settings, from `nih/config.toml` overlaid with `nih/notifyd/config.toml`. `config.example.toml` has every option.
+pub struct Config {
+    pub corner: Corner
+    /// Distance kept between the stack and the screen's edges or bars.
+    pub margin: Insets
+    pub theme: Theme
+    /// Font family for toast text; chosen automatically when unset.
+    pub font: Option<str>
+    /// How many closed notifications are remembered.
+    pub history_length: u64
+    /// Whether notifications brought back from history stay until closed.
+    pub sticky_history: bool
+    /// Toasts do not expire once the user has been away from mouse and keyboard this long.
+    pub idle_threshold: Delay
+    /// Run scripts for notifications that are not shown as well.
+    pub always_run_script: bool
+    pub title_format: str
+    pub body_format: str
+    low: Modifiers
+    normal: Modifiers
+    critical: Modifiers
+    pub rules: Vec<Rule>
+    /// Where icons given by name are found: not a setting, but the system's.
+    pub icon_themes: IconThemes
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        corner: .BottomRight,
+        margin: Insets.uniform(16.0),
+        theme: Theme.neutral(true),
+        font: .None,
+        history_length: 20,
+        sticky_history: true,
+        idle_threshold: Delay.from_seconds(120.0),
+        always_run_script: false,
+        title_format: "%s",
+        body_format: "%b",
+        low: Modifiers.default(),
+        normal: Modifiers.default(),
+        critical: Modifiers.default(),
+        rules: [],
+        icon_themes: IconThemes.none(),
+    }
+}
+
+/// The shared file holds only what every nih program uses.
+priv const SHARED_FIELDS: [Field; 4] = [
+    Field { name: "theme", shape: .Text },
+    Field { name: "theme_file", shape: .Text },
+    Field { name: "colors", shape: .Colors },
+    Field { name: "font", shape: .Text },
+]
+
+priv const OWN_FIELDS: [Field; 15] = [
+    Field { name: "corner", shape: .Text },
+    Field { name: "margin", shape: .Margin },
+    Field { name: "theme", shape: .Text },
+    Field { name: "theme_file", shape: .Text },
+    Field { name: "colors", shape: .Colors },
+    Field { name: "font", shape: .Text },
+    Field { name: "history_length", shape: .Count },
+    Field { name: "sticky_history", shape: .Flag },
+    Field { name: "idle_threshold", shape: .Number },
+    Field { name: "regex", shape: .Flag },
+    Field { name: "always_run_script", shape: .Flag },
+    Field { name: "title_format", shape: .Text },
+    Field { name: "body_format", shape: .Text },
+    Field { name: "urgency", shape: .Urgencies },
+    Field { name: "rule", shape: .Sections },
+]
+
+pub const URGENCY_FIELDS: [Field; 3] = [
+    Field { name: "low", shape: .Section },
+    Field { name: "normal", shape: .Section },
+    Field { name: "critical", shape: .Section },
+]
+
+/// A `[[rule]]` or an `[urgency.*]` section. Rules have filters and modifiers, urgency sections only modifiers.
+pub const SECTION_FIELDS: [Field; 31] = [
+    Field { name: "name", shape: .Text },
+    Field { name: "enabled", shape: .Flag },
+    Field { name: "appname", shape: .Text },
+    Field { name: "summary", shape: .Text },
+    Field { name: "body", shape: .Text },
+    Field { name: "icon", shape: .Text },
+    Field { name: "category", shape: .Text },
+    Field { name: "desktop_entry", shape: .Text },
+    Field { name: "stack_tag", shape: .Text },
+    Field { name: "msg_urgency", shape: .Text },
+    Field { name: "match_transient", shape: .Flag },
+    Field { name: "timeout", shape: .Number },
+    Field { name: "override_timeout", shape: .Number },
+    Field { name: "urgency", shape: .Text },
+    Field { name: "background", shape: .Text },
+    Field { name: "foreground", shape: .Text },
+    Field { name: "frame_color", shape: .Text },
+    Field { name: "highlight", shape: .Text },
+    Field { name: "type", shape: .Text },
+    Field { name: "title_format", shape: .Text },
+    Field { name: "body_format", shape: .Text },
+    Field { name: "new_icon", shape: .Text },
+    Field { name: "default_icon", shape: .Text },
+    Field { name: "skip_display", shape: .Flag },
+    Field { name: "history_ignore", shape: .Flag },
+    Field { name: "set_stack_tag", shape: .Text },
+    Field { name: "set_category", shape: .Text },
+    Field { name: "set_transient", shape: .Flag },
+    Field { name: "script", shape: .Text },
+    Field { name: "override_pause_level", shape: .Level },
+    Field { name: "fullscreen", shape: .Text },
+]
+
+/// The settings of a section that only a rule has.
+priv const RULE_ONLY: [str; 11] = [
+    "name", "enabled", "appname", "summary", "body", "icon", "category", "desktop_entry", "stack_tag",
+    "msg_urgency", "match_transient",
+]
+
+/// A configuration file's text and where it came from.
+pub struct Source {
+    pub text: str
+    pub path: str
+}
+
+/// `~/` is the home directory.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if !path.starts_with("~/") { return path.clone() }
+    let home = std.sys.Env.var("HOME") ?? return path.clone()
+    "$home/${path[2..]}"
+}
+
+/// A path from the configuration: relative ones start from the configuration file's directory.
+priv fn resolve_path(path: str, config_path: str) -> str needs { std.sys.Env } {
+    let expanded = expand_home(path)
+    if expanded.starts_with("/") { return expanded }
+    let slash = std.text.rfind(config_path, "/") ?? return expanded
+    "${config_path[0..slash + 1]}$expanded"
+}
+
+/// `$XDG_CONFIG_HOME/nih`, else `~/.config/nih`.
+priv fn nih_directory() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(base) && base.starts_with("/") { return "$base/nih" }
+    let home = std.sys.Env.var("HOME") ?? return "./nih"
+    "$home/.config/nih"
+}
+
+/// The daemon's own file, unless a path is given.
+pub fn own_config_path() -> str needs { std.sys.Env } { "${nih_directory()}/notifyd/config.toml" }
+
+/// Where the daemon's own file was up to 0.3.0.
+pub fn former_config_path() -> str needs { std.sys.Env } { "${nih_directory()}-notifyd/config.toml" }
+
+/// The file shared by the nih programs.
+pub fn shared_config_path() -> str needs { std.sys.Env } { "${nih_directory()}/config.toml" }
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Mistake, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail Mistake { msg: "$path: stream did not contain valid UTF-8" },
+        _ => ?,
+    }
+}
+
+/// A file's text, or nothing when it does not exist.
+priv fn read_source(path: str) -> Option<Source> needs { std.sys.Fs } fails { Mistake } {
+    let text = read_file(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .None }
+            fail Mistake { msg: "$path: $kind" }
+        }
+        _ => ?,
+    }
+    .Some(Source { text, path: path.clone() })
+}
+
+/// Read the shared file and the daemon's file at `path`. A missing file means defaults.
+pub fn Config.load(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Mistake } {
+    let shared = read_source(shared_config_path())?
+    let own = read_source(path)?
+    Config.from_sources(shared, own)?
+}
+
+priv fn document(source: Option<Source>, fields: [Field]) -> Document fails { Mistake } {
+    let parsed = if source is .Some(given) { Document.parse(given.text, given.path)? } else { Document.parse("", "")? }
+    parsed.check(fields)?
+    parsed
+}
+
+/// Read the shared file and the daemon's file; mistakes name the file they are in.
+pub fn Config.from_sources(shared: Option<Source>, own: Option<Source>) -> Config
+    needs { std.sys.Fs, std.sys.Env }
+    fails { Mistake }
+{
+    let shared_file = document(shared, SHARED_FIELDS)?
+    let own_file = document(own, OWN_FIELDS)?
+    let theme_place = place_of(own_file.path)
+    let theme_name = own_file.root.get_str("theme")
+    if theme_name is .None {
+        theme_name = shared_file.root.get_str("theme")
+        if theme_name is .Some(_) { theme_place = place_of(shared_file.path) }
+    }
+    let dark = match theme_name {
+        .None => true,
+        .Some(name) => {
+            if name != "dark" && name != "light" {
+                fail Mistake { msg: "${theme_place}theme: unknown theme ${quoted(name)}, expected dark or light" }
+            }
+            name == "dark"
+        }
+    }
+    let layers = theme_layers(shared_file, true)?
+    layers.append_move(theme_layers(own_file, false)?)
+    let config = settings(own_file.root) catch {
+        Mistake { msg } => fail Mistake { msg: "${place_of(own_file.path)}$msg" },
+    }
+    config.theme = resolve_theme(dark, layers)?
+    let font = own_file.root.get_str("font") ?? shared_file.root.get_str("font") ?? ""
+    config.font = if font.len() > 0 { .Some(font) } else { .None }
+    config
+}
+
+/// The theme file and colors of one configuration file.
+priv fn theme_layers(doc: Document, shared: bool) -> Vec<Layer> needs { std.sys.Fs, std.sys.Env } fails { Mistake } {
+    let layers: Vec<Layer> = []
+    let place = place_of(doc.path)
+    let theme_file = doc.root.get_str("theme_file") ?? ""
+    if theme_file.len() > 0 {
+        let path = resolve_path(theme_file, doc.path)
+        let css = read_file(path) catch {
+            std.sys.IoError { kind, .. } => fail Mistake { msg: "${place}theme_file: $path: $kind" },
+            Mistake { msg } => fail Mistake { msg: "${place}theme_file: $msg" },
+        }
+        layers.push(Layer.Css { css, place: "${place}theme_file: $path: " })
+    }
+    let colors: Vec<NamedColor> = []
+    if doc.root.get("colors") is .Some(.Table(entries)) {
+        for entry in entries {
+            if entry.value is .Str(v) { colors.push(NamedColor { name: entry.key.clone(), value: v.clone() }) }
+        }
+    }
+    colors.sort_by { a, b => a.name.cmp(b.name) }
+    layers.push(Layer.Colors { colors, place: "${place}colors.", shared })
+    layers
+}
+
+/// Everything but the theme and font, which come from both files.
+priv fn settings(root: toml.Value) -> Config fails { Mistake } {
+    let config = Config.default()
+    if root.get_str("corner") is .Some(name) {
+        config.corner = Corner.parse(name) ?? fail Mistake {
+            msg: "corner: unknown corner ${quoted(name)}, expected one of $CORNER_NAMES",
+        }
+    }
+    if root.get("margin") is .Some(value) {
+        let margin = if value is .Str(text) { Insets.from_css(text) } else { Insets.from_sides(sides_of(value) ?? []) }
+        config.margin = margin ?? fail Mistake {
+            msg: "margin: expected 1 to 4 numbers, as for the CSS margin shorthand",
+        }
+    }
+    if root.get("history_length") is .Some(.Int(v)) { config.history_length = v.to_u64() }
+    if number_in(root, "idle_threshold") is .Some(seconds) {
+        config.idle_threshold = delay_of(seconds) ?? fail Mistake { msg: "idle_threshold: expected seconds, 0 or more" }
+    }
+    config.sticky_history = root.get_bool("sticky_history") ?? config.sticky_history
+    config.always_run_script = root.get_bool("always_run_script") ?? config.always_run_script
+    config.title_format = root.get_str("title_format") ?? config.title_format.clone()
+    config.body_format = root.get_str("body_format") ?? config.body_format.clone()
+    if root.get("urgency") is .Some(sections) {
+        config.low = urgency_section(sections, "low")?
+        config.normal = urgency_section(sections, "normal")?
+        config.critical = urgency_section(sections, "critical")?
+    }
+    if root.get("rule") is .Some(.Array(items)) {
+        config.rules = rules_in(items, root.get_bool("regex") ?? false)?
+    }
+    config
+}
+
+priv fn number_in(table: toml.Value, name: str) -> Option<f64> {
+    match table.get(name) {
+        .Some(.Int(v)) => .Some(v.to_f64()),
+        .Some(.Float(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn delay_of(seconds: f64) -> Option<Delay> {
+    if seconds.is_finite() && seconds >= 0.0 { .Some(Delay.from_seconds(seconds)) } else { .None }
+}
+
+priv fn urgency_section(sections: toml.Value, name: str) -> Modifiers fails { Mistake } {
+    let section = sections.get(name) ?? return Modifiers.default()
+    let place = "urgency.$name"
+    for field in RULE_ONLY {
+        if section.get(field) is .Some(_) {
+            fail Mistake { msg: "$place: only settings that change a notification belong here" }
+        }
+    }
+    if section.get("urgency") is .Some(_) {
+        fail Mistake { msg: "$place: a section for one urgency cannot change the urgency" }
+    }
+    modifiers_in(section, place)?
+}
+
+priv fn rules_in(items: Vec<toml.Value>, is_regex: bool) -> Vec<Rule> fails { Mistake } {
+    let rules: Vec<Rule> = []
+    for i in 0..items.len() {
+        let name = items[i].get_str("name") ?? ""
+        if name.len() == 0 { fail Mistake { msg: "rule ${i + 1}: every rule needs a name" } }
+        let place = "rule ${quoted(name)}"
+        for rule in rules {
+            if rule.name == name { fail Mistake { msg: "$place: there is another rule with this name" } }
+        }
+        let filters = filters_in(items[i], place, is_regex)?
+        let modifiers = modifiers_in(items[i], place)?
+        rules.push(Rule { name, enabled: items[i].get_bool("enabled") ?? true, filters, modifiers })
+    }
+    rules
+}
+
+priv fn pattern_in(section: toml.Value, place: str, field: str, is_regex: bool) -> Option<Pattern> fails { Mistake } {
+    let text = section.get_str(field) ?? return .None
+    let pattern = Pattern.new(text, is_regex) catch { Mistake { msg } => fail Mistake { msg: "$place: $field: $msg" } }
+    .Some(pattern)
+}
+
+priv fn filters_in(section: toml.Value, place: str, is_regex: bool) -> Filters fails { Mistake } {
+    Filters {
+        appname: pattern_in(section, place, "appname", is_regex)?,
+        summary: pattern_in(section, place, "summary", is_regex)?,
+        body: pattern_in(section, place, "body", is_regex)?,
+        icon: pattern_in(section, place, "icon", is_regex)?,
+        category: pattern_in(section, place, "category", is_regex)?,
+        desktop_entry: pattern_in(section, place, "desktop_entry", is_regex)?,
+        stack_tag: pattern_in(section, place, "stack_tag", is_regex)?,
+        msg_urgency: urgency_in(section, place, "msg_urgency")?,
+        match_transient: section.get_bool("match_transient"),
+    }
+}
+
+priv fn urgency_in(section: toml.Value, place: str, field: str) -> Option<Urgency> fails { Mistake } {
+    let name = section.get_str(field) ?? return .None
+    let urgency = Urgency.parse(name) ?? fail Mistake {
+        msg: "$place: $field: unknown urgency ${quoted(name)}, expected low, normal or critical",
+    }
+    .Some(urgency)
+}
+
+priv fn delay_in(section: toml.Value, place: str, field: str) -> Option<Delay> fails { Mistake } {
+    let seconds = number_in(section, field) ?? return .None
+    let delay = delay_of(seconds) ?? fail Mistake { msg: "$place: $field: expected seconds, 0 or more" }
+    .Some(delay)
+}
+
+priv fn color_in(section: toml.Value, place: str, field: str) -> Option<Rgba> fails { Mistake } {
+    let text = section.get_str(field) ?? return .None
+    let color = color_of(text) catch { Mistake { msg } => fail Mistake { msg: "$place: $field: $msg" } }
+    .Some(color)
+}
+
+priv fn modifiers_in(section: toml.Value, place: str) -> Modifiers fails { Mistake } {
+    let kind: Option<Kind> = .None
+    if section.get_str("type") is .Some(name) {
+        kind = Kind.parse(name)
+        if kind is .None {
+            fail Mistake {
+                msg: "$place: type: unknown type ${quoted(name)}, expected success, info, warning, error or loading",
+            }
+        }
+    }
+    let level: Option<u32> = .None
+    if section.get_int("override_pause_level") is .Some(value) {
+        if value > 100 { fail Mistake { msg: "$place: override_pause_level: expected 0 to 100" } }
+        level = .Some(value.to_u32())
+    }
+    let fullscreen: Option<Fullscreen> = .None
+    if section.get_str("fullscreen") is .Some(name) {
+        fullscreen = Fullscreen.parse(name)
+        if fullscreen is .None {
+            fail Mistake {
+                msg: "$place: fullscreen: unknown value ${quoted(name)}, expected show, delay or pushback",
+            }
+        }
+    }
+    Modifiers {
+        timeout: delay_in(section, place, "timeout")?,
+        override_timeout: delay_in(section, place, "override_timeout")?,
+        urgency: urgency_in(section, place, "urgency")?,
+        colors: Colors {
+            background: color_in(section, place, "background")?,
+            foreground: color_in(section, place, "foreground")?,
+            frame: color_in(section, place, "frame_color")?,
+            highlight: color_in(section, place, "highlight")?,
+        },
+        kind,
+        title_format: section.get_str("title_format"),
+        body_format: section.get_str("body_format"),
+        new_icon: section.get_str("new_icon"),
+        default_icon: section.get_str("default_icon"),
+        skip_display: section.get_bool("skip_display"),
+        history_ignore: section.get_bool("history_ignore"),
+        set_stack_tag: section.get_str("set_stack_tag"),
+        set_category: section.get_str("set_category"),
+        set_transient: section.get_bool("set_transient"),
+        script: section.get_str("script"),
+        override_pause_level: level,
+        fullscreen,
+    }
+}
+
+/// The settings for a notification's urgency, which a rule may change, overlaid with every enabled rule that matches, in file order.
+pub fn Config.modifiers_for(config: Config, n: Incoming) -> Modifiers {
+    let from_rules = Modifiers.default()
+    for rule in config.rules {
+        if rule.enabled && rule.filters.matches(n) { from_rules.apply(rule.modifiers) }
+    }
+    let modifiers = match from_rules.urgency ?? n.urgency {
+        .Low => config.low.clone(),
+        .Normal => config.normal.clone(),
+        .Critical => config.critical.clone(),
+    }
+    modifiers.apply(from_rules)
+    modifiers
+}
+
+/// Enable, disable or (with nothing) toggle a rule. Returns its new state.
+pub fn Config.set_rule_enabled(mut config: Config, name: str, enabled: Option<bool>) -> Option<bool> {
+    for rule in mut config.rules {
+        if rule.name != name { continue }
+        rule.enabled = enabled ?? !rule.enabled
+        return .Some(rule.enabled)
+    }
+    .None
+}

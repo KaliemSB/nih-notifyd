@@ -1,0 +1,144 @@
+namespace nih.notifyd
+
+priv const DOCTYPE: str = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"
+ \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">
+"
+
+priv const STANDARD_INTERFACES: str = "  <interface name=\"org.freedesktop.DBus.Introspectable\">
+    <method name=\"Introspect\">
+      <arg type=\"s\" direction=\"out\"/>
+    </method>
+  </interface>
+  <interface name=\"org.freedesktop.DBus.Peer\">
+    <method name=\"Ping\">
+    </method>
+    <method name=\"GetMachineId\">
+      <arg type=\"s\" direction=\"out\"/>
+    </method>
+  </interface>
+"
+
+priv const OWN_INTERFACES: str = "  <interface name=\"org.freedesktop.DBus.Properties\">
+    <method name=\"Get\">
+      <arg name=\"interface_name\" type=\"s\" direction=\"in\"/>
+      <arg name=\"property_name\" type=\"s\" direction=\"in\"/>
+      <arg type=\"v\" direction=\"out\"/>
+    </method>
+    <method name=\"Set\">
+      <arg name=\"interface_name\" type=\"s\" direction=\"in\"/>
+      <arg name=\"property_name\" type=\"s\" direction=\"in\"/>
+      <arg name=\"value\" type=\"v\" direction=\"in\"/>
+    </method>
+    <method name=\"GetAll\">
+      <arg name=\"interface_name\" type=\"s\" direction=\"in\"/>
+      <arg type=\"a{sv}\" direction=\"out\"/>
+    </method>
+    <signal name=\"PropertiesChanged\">
+      <arg name=\"interface_name\" type=\"s\"/>
+      <arg name=\"changed_properties\" type=\"a{sv}\"/>
+      <arg name=\"invalidated_properties\" type=\"as\"/>
+    </signal>
+  </interface>
+  <interface name=\"org.freedesktop.Notifications\">
+    <method name=\"Notify\">
+      <arg name=\"app_name\" type=\"s\" direction=\"in\"/>
+      <arg name=\"replaces_id\" type=\"u\" direction=\"in\"/>
+      <arg name=\"app_icon\" type=\"s\" direction=\"in\"/>
+      <arg name=\"summary\" type=\"s\" direction=\"in\"/>
+      <arg name=\"body\" type=\"s\" direction=\"in\"/>
+      <arg name=\"actions\" type=\"as\" direction=\"in\"/>
+      <arg name=\"hints\" type=\"a{sv}\" direction=\"in\"/>
+      <arg name=\"expire_timeout\" type=\"i\" direction=\"in\"/>
+      <arg type=\"u\" direction=\"out\"/>
+    </method>
+    <method name=\"CloseNotification\">
+      <arg name=\"id\" type=\"u\" direction=\"in\"/>
+    </method>
+    <method name=\"GetCapabilities\">
+      <arg type=\"as\" direction=\"out\"/>
+    </method>
+    <method name=\"GetServerInformation\">
+      <arg type=\"s\" direction=\"out\"/>
+      <arg type=\"s\" direction=\"out\"/>
+      <arg type=\"s\" direction=\"out\"/>
+      <arg type=\"s\" direction=\"out\"/>
+    </method>
+    <signal name=\"NotificationClosed\">
+      <arg name=\"id\" type=\"u\"/>
+      <arg name=\"reason\" type=\"u\"/>
+    </signal>
+    <signal name=\"ActionInvoked\">
+      <arg name=\"id\" type=\"u\"/>
+      <arg name=\"action_key\" type=\"s\"/>
+    </signal>
+  </interface>
+  <interface name=\"org.nihnotifyd.Control1\">
+    <!-- Close the newest notification shown. -->
+    <method name=\"CloseLast\">
+    </method>
+    <method name=\"CloseAll\">
+    </method>
+    <!-- Invoke an action of a notification shown; id 0 means the newest one, and an empty key its default action. -->
+    <method name=\"Action\">
+      <arg name=\"id\" type=\"u\" direction=\"in\"/>
+      <arg name=\"key\" type=\"s\" direction=\"in\"/>
+    </method>
+    <!-- Show a notification from history again; id 0 means the most recent one. -->
+    <method name=\"HistoryPop\">
+      <arg name=\"id\" type=\"u\" direction=\"in\"/>
+    </method>
+    <method name=\"HistoryRemove\">
+      <arg name=\"id\" type=\"u\" direction=\"in\"/>
+    </method>
+    <method name=\"HistoryClear\">
+    </method>
+    <!-- Most recent first: id, application, summary, body, urgency, arrival time. -->
+    <method name=\"HistoryList\">
+      <arg type=\"a(ussssx)\" direction=\"out\"/>
+    </method>
+    <!-- Change whether a rule applies: 0 disables, 1 enables, 2 toggles. Returns the new state. -->
+    <method name=\"RuleEnable\">
+      <arg name=\"name\" type=\"s\" direction=\"in\"/>
+      <arg name=\"state\" type=\"u\" direction=\"in\"/>
+      <arg type=\"b\" direction=\"out\"/>
+    </method>
+    <!-- Every rule's name and whether it is enabled, in file order. -->
+    <method name=\"RuleList\">
+      <arg type=\"a(sb)\" direction=\"out\"/>
+    </method>
+    <!-- Read the configuration file again. Fails, keeping the old configuration, if the file has a mistake. -->
+    <method name=\"ConfigReload\">
+    </method>
+    <method name=\"Ping\">
+    </method>
+    <signal name=\"HistoryRemoved\">
+      <arg name=\"id\" type=\"u\"/>
+    </signal>
+    <signal name=\"HistoryCleared\">
+    </signal>
+    <signal name=\"ConfigReloaded\">
+    </signal>
+    <property name=\"DisplayedLength\" type=\"u\" access=\"read\"/>
+    <property name=\"HistoryLength\" type=\"u\" access=\"read\"/>
+    <!-- 0 shows everything; a notification is held back while this is above its own `override_pause_level`. -->
+    <property name=\"PauseLevel\" type=\"u\" access=\"readwrite\"/>
+    <property name=\"Paused\" type=\"b\" access=\"readwrite\"/>
+    <property name=\"WaitingLength\" type=\"u\" access=\"read\"/>
+  </interface>
+"
+
+/// The next name on the way from `path` to the service's object, if it lies above it.
+priv fn child_of(path: str) -> Option<str> {
+    match path {
+        "/" => .Some("org"),
+        "/org" => .Some("freedesktop"),
+        "/org/freedesktop" => .Some("Notifications"),
+        _ => .None,
+    }
+}
+
+/// What can be called at a path, as XML.
+priv fn introspection(path: str) -> str {
+    let inside = if child_of(path) is .Some(child) { "  <node name=\"$child\"/>\n" } else { OWN_INTERFACES }
+    "$DOCTYPE<node>\n$STANDARD_INTERFACES$inside</node>\n"
+}

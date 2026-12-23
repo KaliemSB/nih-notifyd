@@ -1,0 +1,507 @@
+namespace nih.notifyd
+
+pub extern service Xcb {
+    fn connect(display: u64, mut screen: i32) -> u64 = "xcb_connect";
+    fn has_error(c: u64) -> i32 = "xcb_connection_has_error";
+    fn descriptor(c: u64) -> i32 = "xcb_get_file_descriptor";
+    fn setup(c: u64) -> u64 = "xcb_get_setup";
+    fn roots(setup: u64) -> u64 = "xcb_setup_roots_iterator";
+    fn next_root(mut roots: RootIterator) = "xcb_screen_next";
+    fn depths(screen: u64) -> u64 = "xcb_screen_allowed_depths_iterator";
+    fn largest_request(c: u64) -> u32 = "xcb_get_maximum_request_length";
+    fn id(c: u64) -> u32 = "xcb_generate_id";
+    fn flush(c: u64) -> i32 = "xcb_flush";
+    fn next_event(c: u64) -> u64 = "xcb_poll_for_event";
+    fn atom(c: u64, existing: u8, length: u16, @ptr name: [u8]) -> u32 = "xcb_intern_atom";
+    fn atom_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_intern_atom_reply";
+    fn property(c: u64, delete: u8, window: u32, name: u32, kind: u32, offset: u32, length: u32) -> u32 = "xcb_get_property";
+    fn property_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_get_property_reply";
+    fn set_property(c: u64, mode: u8, window: u32, name: u32, kind: u32, format: u8, length: u32, @ptr data: [u8]) -> u32 = "xcb_change_property";
+    fn owner(c: u64, selection: u32) -> u32 = "xcb_get_selection_owner";
+    fn owner_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_get_selection_owner_reply";
+    fn tree(c: u64, window: u32) -> u32 = "xcb_query_tree";
+    fn tree_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_query_tree_reply";
+    fn attributes(c: u64, window: u32) -> u32 = "xcb_get_window_attributes";
+    fn attributes_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_get_window_attributes_reply";
+    fn set_attributes(c: u64, window: u32, mask: u32, @ptr values: [u32]) -> u32 = "xcb_change_window_attributes";
+    fn colormap(c: u64, alloc: u8, map: u32, window: u32, visual: u32) -> u32 = "xcb_create_colormap";
+    fn window(c: u64, depth: u8, window: u32, parent: u32, x: i16, y: i16, w: u16, h: u16, border: u16, class: u16, visual: u32, mask: u32, @ptr values: [u32]) -> u32 = "xcb_create_window";
+    fn gc(c: u64, gc: u32, drawable: u32, mask: u32, values: u64) -> u32 = "xcb_create_gc";
+    fn free_gc(c: u64, gc: u32) -> u32 = "xcb_free_gc";
+    fn map(c: u64, window: u32) -> u32 = "xcb_map_window";
+    fn destroy(c: u64, window: u32) -> u32 = "xcb_destroy_window";
+    fn put(c: u64, format: u8, drawable: u32, gc: u32, w: u16, h: u16, x: i16, y: i16, left: u8, depth: u8, length: u32, @ptr data: [u32]) -> u32 = "xcb_put_image";
+    fn shape(c: u64, op: u8, kind: u8, order: u8, window: u32, x: i16, y: i16, count: u32, @ptr boxes: [u16]) -> u32 = "xcb_shape_rectangles";
+    fn monitors(c: u64, window: u32, active: u8) -> u32 = "xcb_randr_get_monitors";
+    fn monitors_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_randr_get_monitors_reply";
+    fn extension(c: u64, length: u16, @ptr name: [u8]) -> u32 = "xcb_query_extension";
+    fn extension_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_query_extension_reply";
+    fn modes(c: u64, window: u32) -> u32 = "xcb_randr_get_screen_resources_current";
+    fn modes_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_randr_get_screen_resources_current_reply";
+    fn crtc(c: u64, crtc: u32, time: u32) -> u32 = "xcb_randr_get_crtc_info";
+    fn crtc_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_randr_get_crtc_info_reply";
+    fn saver(c: u64, drawable: u32) -> u32 = "xcb_screensaver_query_info";
+    fn saver_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_screensaver_query_info_reply";
+    fn cursors(c: u64, screen: u64, mut cursors: u64) -> i32 = "xcb_cursor_context_new";
+    fn cursor(cursors: u64, name: std.ffi.CStr) -> u32 = "xcb_cursor_load_cursor";
+    fn free_cursors(cursors: u64) = "xcb_cursor_context_free";
+}
+
+/// `xcb_screen_iterator_t`.
+@derive(Copy)
+@repr(C)
+pub struct RootIterator {
+    data: u64
+    rem: i32
+    index: i32
+}
+
+/// What the X server reports, reduced to what the toasts react to. Positions are in pixels.
+@derive(Copy, Eq, std.Show)
+pub enum ScreenEvent {
+    Exposed { area: Box }
+    Moved { x: i64, y: i64 }
+    Pressed { x: i64, y: i64, button: u8 }
+    Released { x: i64, y: i64, button: u8 }
+    Left
+    PropertyChanged { window: u32, name: u32 }
+    Other
+}
+
+/// The X screen, and the toast window while there is one.
+pub struct Screen {
+    c: u64
+    screen: u64
+    pub root: u32
+    pub number: i32
+    pub width: i64
+    pub height: i64
+    /// A visual with an alpha channel, and its colormap.
+    visual: u32
+    colormap: u32
+    /// Pixels per pixel of the layout.
+    pub scale: f64
+    window: u32
+    gc: u32
+    window_width: i64
+    input: Box
+    /// The cursor over the window, and those of the user's theme: 0 until the pointer needs them.
+    cursor: u32
+    arrow: u32
+    hand: u32
+    pub active_window: u32
+    pub window_state: u32
+    fullscreen_state: u32
+    /// The focused window, whose state is watched.
+    pub focused: u32
+    /// Whether the server tells about monitors, and about idle time: libxcb gives up the connection when asked in vain.
+    has_monitors: bool
+    has_saver: bool
+}
+
+priv const CARDINAL: u32 = 6
+priv const STRING: u32 = 31
+priv const RESOURCE_MANAGER: u32 = 23
+priv const WM_CLASS: u32 = 67
+priv const WINDOW: u32 = 33
+priv const ATOM: u32 = 4
+priv const PROPERTY_EVENTS: u32 = 0x400000
+priv const INTERLACED: u32 = 0x10
+priv const DOUBLE_SCANNED: u32 = 0x20
+
+pub fn Screen.open() -> Option<Screen> needs { Xcb, Heap, std.sys.Env, std.sys.Fs, std.Unsafe } {
+    let number: i32 = 0
+    let c = Xcb.connect(0, mut number)
+    if Xcb.has_error(c) != 0 { return .None }
+    let setup = Xcb.setup(c)
+    let roots = RootIterator { data: Xcb.roots(setup), rem: peek<u8>(setup + 28).to_i32(), index: 0 }
+    for _ in 0..number { Xcb.next_root(mut roots) }
+    let screen = roots.data
+    let root = peek<u32>(screen)
+    let visual = transparent_visual(screen)?
+    let colormap = Xcb.id(c)
+    let _ = Xcb.colormap(c, 0, colormap, root, visual)
+    let out = Screen {
+        c,
+        screen,
+        root,
+        number,
+        width: peek<u16>(screen + 20).to_i64(),
+        height: peek<u16>(screen + 22).to_i64(),
+        visual,
+        colormap,
+        scale: 1.0,
+        window: 0,
+        gc: 0,
+        window_width: 0,
+        input: NO_BOX,
+        cursor: 0,
+        arrow: 0,
+        hand: 0,
+        active_window: 0,
+        window_state: 0,
+        fullscreen_state: 0,
+        focused: 0,
+        has_monitors: false,
+        has_saver: false,
+    }
+    out.has_monitors = out.has_extension("RANDR")
+    out.has_saver = out.has_extension("MIT-SCREEN-SAVER")
+    out.active_window = out.atom("_NET_ACTIVE_WINDOW")
+    out.window_state = out.atom("_NET_WM_STATE")
+    out.fullscreen_state = out.atom("_NET_WM_STATE_FULLSCREEN")
+    out.scale = out.display_scale()
+    .Some(out)
+}
+
+priv fn transparent_visual(screen: u64) -> Option<u32> needs { Xcb, std.Unsafe } {
+    let depth = Xcb.depths(screen)
+    for _ in 0..peek<u8>(screen + 39) {
+        let count = peek<u16>(depth + 2).to_u64()
+        if peek<u8>(depth) == 32 && count > 0 { return .Some(peek<u32>(depth + 8)) }
+        depth += 8 + count * 24
+    }
+    .None
+}
+
+pub fn Screen.descriptor(screen: Screen) -> i32 needs { Xcb } { Xcb.descriptor(screen.c) }
+
+pub fn Screen.is_lost(screen: Screen) -> bool needs { Xcb } { Xcb.has_error(screen.c) != 0 }
+
+pub fn Screen.flush(screen: Screen) needs { Xcb } { let _ = Xcb.flush(screen.c) }
+
+pub fn Screen.atom(screen: Screen, name: str) -> u32 needs { Xcb, Heap, std.Unsafe } {
+    let bytes = c_bytes(name)
+    let reply = Xcb.atom_reply(screen.c, Xcb.atom(screen.c, 0, name.len().to_u16(), bytes), 0)
+    if reply == 0 { return 0 }
+    let atom = peek<u32>(reply + 8)
+    Heap.free(reply)
+    atom
+}
+
+priv fn Screen.has_extension(screen: Screen, name: str) -> bool needs { Xcb, Heap, std.Unsafe } {
+    let bytes = c_bytes(name)
+    let reply = Xcb.extension_reply(screen.c, Xcb.extension(screen.c, name.len().to_u16(), bytes), 0)
+    if reply == 0 { return false }
+    let present = peek<u8>(reply + 8) != 0
+    Heap.free(reply)
+    present
+}
+
+/// Whether a compositor draws windows with transparency on this screen.
+pub fn Screen.has_compositor(screen: Screen) -> bool needs { Xcb, Heap, std.Unsafe } {
+    let selection = screen.atom("_NET_WM_CM_S${screen.number}")
+    let reply = Xcb.owner_reply(screen.c, Xcb.owner(screen.c, selection), 0)
+    if reply == 0 { return false }
+    let owner = peek<u32>(reply + 8)
+    Heap.free(reply)
+    owner != 0
+}
+
+/// A window property made of 32-bit values; empty when it is not set.
+priv fn Screen.values(screen: Screen, window: u32, name: u32, kind: u32, limit: u32) -> Vec<u32>
+    needs { Xcb, Heap, std.Unsafe }
+{
+    let out: Vec<u32> = []
+    let reply = Xcb.property_reply(screen.c, Xcb.property(screen.c, 0, window, name, kind, 0, limit), 0)
+    if reply == 0 { return out }
+    if peek<u8>(reply + 1) == 32 {
+        for i in 0..peek<u32>(reply + 16).to_u64() { out.push(peek<u32>(reply + 32 + i * 4)) }
+    }
+    Heap.free(reply)
+    out
+}
+
+/// The X resources, from the server or else from the user's file.
+priv fn Screen.resources(screen: Screen) -> str needs { Xcb, Heap, std.sys.Env, std.sys.Fs, std.Unsafe } {
+    let cookie = Xcb.property(screen.c, 0, screen.root, RESOURCE_MANAGER, STRING, 0, 0x100000)
+    let reply = Xcb.property_reply(screen.c, cookie, 0)
+    if reply != 0 {
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..peek<u32>(reply + 16).to_u64() { bytes.push_byte(peek<u8>(reply + 32 + i)) }
+        Heap.free(reply)
+        if bytes.len() > 0 { return bytes.into_str_lossy() }
+    }
+    for name in [".Xresources", ".Xdefaults"] {
+        let text = std.sys.Fs.read_text(expand_home("~/$name")) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        if text.len() > 0 { return text }
+    }
+    ""
+}
+
+/// The dots per inch the X resources give text.
+pub fn resource_dpi(resources: str) -> Option<f64> {
+    let found: Option<f64> = .None
+    for line in resources.split("\n") {
+        let colon = line.find(":") ?? continue
+        let name = line[0..colon].trim()
+        if name == "Xft.dpi" || name == "Xft*dpi" || name == "*dpi" {
+            if number(line[colon + 1..].trim()) is .Some(dpi) && dpi > 0.0 { found = .Some(dpi) }
+        }
+    }
+    found
+}
+
+/// How much a monitor's density enlarges toasts, in twelfths, from its size in pixels and in millimeters.
+pub fn density_scale(width: f64, height: f64, width_mm: f64, height_mm: f64) -> f64 {
+    let per_mm = (width * height / (width_mm * height_mm)).sqrt()
+    let scale = (per_mm * 12.0 * 25.4 / 96.0).round() / 12.0
+    if scale > 1.0 && scale <= 20.0 { scale } else { 1.0 }
+}
+
+priv fn Screen.display_scale(screen: Screen) -> f64
+    needs { Xcb, Heap, std.sys.Env, std.sys.Fs, std.Unsafe }
+{
+    let forced = std.sys.Env.var("GPUI_X11_SCALE_FACTOR") ?? ""
+    if number(forced) is .Some(scale) && scale > 0.0 { return scale }
+    if lower(forced) != "randr" {
+        if resource_dpi(screen.resources()) is .Some(dpi) { return dpi / 96.0 }
+    }
+    if !screen.has_monitors { return 1.0 }
+    let reply = Xcb.monitors_reply(screen.c, Xcb.monitors(screen.c, screen.root, 1), 0)
+    if reply == 0 { return 1.0 }
+    let scale: Option<f64> = .None
+    let at = reply + 32
+    for _ in 0..peek<u32>(reply + 12) {
+        let width_mm = peek<u32>(at + 16).to_f64()
+        let height_mm = peek<u32>(at + 20).to_f64()
+        let primary = peek<u8>(at + 4) != 0
+        if width_mm > 0.0 && height_mm > 0.0 && (primary || scale is .None) {
+            scale = .Some(density_scale(peek<u16>(at + 12).to_f64(), peek<u16>(at + 14).to_f64(), width_mm, height_mm))
+            if primary { break }
+        }
+        at += 24 + peek<u16>(at + 6).to_u64() * 4
+    }
+    Heap.free(reply)
+    scale ?? 1.0
+}
+
+/// Time between two pictures of a monitor, in nanoseconds, from the clock and the size of its mode; that of 60 Hz when they do not tell.
+pub fn refresh_period(clock: u64, across: u64, down: u64) -> u64 {
+    if clock == 0 || across == 0 || down == 0 { return 16666667 }
+    std.num.max(across * down * 1000000000 / clock, 1000000)
+}
+
+/// The refresh period of the monitor that shows a point, or else of the first one that is on.
+pub fn Screen.period_at(screen: Screen, x: i64, y: i64) -> u64 needs { Xcb, Heap, std.Unsafe } {
+    if !screen.has_monitors { return refresh_period(0, 0, 0) }
+    let reply = Xcb.modes_reply(screen.c, Xcb.modes(screen.c, screen.root), 0)
+    if reply == 0 { return refresh_period(0, 0, 0) }
+    let crtcs = peek<u16>(reply + 16).to_u64()
+    let modes = reply + 32 + (crtcs + peek<u16>(reply + 18).to_u64()) * 4
+    let time = peek<u32>(reply + 12)
+    let mode: u32 = 0
+    for i in 0..crtcs {
+        let crtc = Xcb.crtc_reply(screen.c, Xcb.crtc(screen.c, peek<u32>(reply + 32 + i * 4), time), 0)
+        if crtc == 0 { continue }
+        let left = peek<i16>(crtc + 12).to_i64()
+        let top = peek<i16>(crtc + 14).to_i64()
+        let area = Box { left, top, right: left + peek<u16>(crtc + 16).to_i64(), bottom: top + peek<u16>(crtc + 18).to_i64() }
+        let shows = x >= area.left && x < area.right && y >= area.top && y < area.bottom
+        if mode == 0 || shows { mode = peek<u32>(crtc + 20) }
+        Heap.free(crtc)
+        if shows { break }
+    }
+    let period = refresh_period(0, 0, 0)
+    for i in 0..peek<u16>(reply + 20).to_u64() {
+        let at = modes + i * 32
+        if peek<u32>(at) == mode {
+            let clock = peek<u32>(at + 8).to_u64()
+            let flags = peek<u32>(at + 28)
+            if flags & INTERLACED != 0 { clock *= 2 }
+            if flags & DOUBLE_SCANNED != 0 { clock /= 2 }
+            period = refresh_period(clock, peek<u16>(at + 16).to_u64(), peek<u16>(at + 24).to_u64())
+        }
+    }
+    Heap.free(reply)
+    period
+}
+
+/// Space reserved along the screen's edges by the bars currently shown, in pixels.
+pub fn Screen.bars(screen: Screen) -> Insets needs { Xcb, Heap, std.Unsafe } {
+    let partial = screen.atom("_NET_WM_STRUT_PARTIAL")
+    let simple = screen.atom("_NET_WM_STRUT")
+    let struts: Vec<Strut> = []
+    let level: Vec<u32> = [screen.root]
+    while level.len() > 0 {
+        let requests: Vec<u32> = []
+        let trees: Vec<u32> = []
+        for window in level {
+            requests.push(Xcb.property(screen.c, 0, window, partial, CARDINAL, 0, 12))
+            requests.push(Xcb.property(screen.c, 0, window, simple, CARDINAL, 0, 4))
+            trees.push(Xcb.tree(screen.c, window))
+        }
+        let below: Vec<u32> = []
+        for i in 0..level.len() {
+            let values = screen.strut_values(requests[i * 2])
+            let older = screen.strut_values(requests[i * 2 + 1])
+            if values.len() < 12 { values = older.clone() }
+            if values.len() >= 4 && screen.is_viewable(level[i]) {
+                if Strut.from_values(values) is .Some(strut) { struts.push(strut) }
+            }
+            let reply = Xcb.tree_reply(screen.c, trees[i], 0)
+            if reply == 0 { continue }
+            for n in 0..peek<u16>(reply + 16).to_u64() { below.push(peek<u32>(reply + 32 + n * 4)) }
+            Heap.free(reply)
+        }
+        level = below
+    }
+    reserved(struts, screen.width, screen.height, Area { x: 0, y: 0, width: screen.width, height: screen.height })
+}
+
+priv fn Screen.strut_values(screen: Screen, cookie: u32) -> Vec<u32> needs { Xcb, Heap, std.Unsafe } {
+    let out: Vec<u32> = []
+    let reply = Xcb.property_reply(screen.c, cookie, 0)
+    if reply == 0 { return out }
+    if peek<u8>(reply + 1) == 32 {
+        for i in 0..peek<u32>(reply + 16).to_u64() { out.push(peek<u32>(reply + 32 + i * 4)) }
+    }
+    Heap.free(reply)
+    out
+}
+
+priv fn Screen.is_viewable(screen: Screen, window: u32) -> bool needs { Xcb, Heap, std.Unsafe } {
+    let reply = Xcb.attributes_reply(screen.c, Xcb.attributes(screen.c, window), 0)
+    if reply == 0 { return false }
+    let state = peek<u8>(reply + 26)
+    Heap.free(reply)
+    state == 2
+}
+
+/// Milliseconds since the last mouse or keyboard input, when the server can tell.
+pub fn Screen.idle_time(screen: Screen) -> Option<u64> needs { Xcb, Heap, std.Unsafe } {
+    if !screen.has_saver { return .None }
+    let reply = Xcb.saver_reply(screen.c, Xcb.saver(screen.c, screen.root), 0)
+    if reply == 0 { return .None }
+    let idle = peek<u32>(reply + 16).to_u64()
+    Heap.free(reply)
+    .Some(idle)
+}
+
+/// Have the window manager's focus changes reported from now on.
+pub fn Screen.watch_focus(screen: Screen) needs { Xcb } {
+    let _ = Xcb.set_attributes(screen.c, screen.root, 0x800, [PROPERTY_EVENTS])
+}
+
+/// Whether the focused window is fullscreen. Its state is watched from now on.
+pub fn Screen.is_fullscreen(mut screen: Screen) -> bool needs { Xcb, Heap, std.Unsafe } {
+    let active = screen.values(screen.root, screen.active_window, WINDOW, 1)
+    let focused = active.get(0) ?? 0
+    if focused != screen.focused {
+        if screen.focused != 0 && screen.focused != screen.window {
+            let _ = Xcb.set_attributes(screen.c, screen.focused, 0x800, [0])
+        }
+        if focused != 0 { let _ = Xcb.set_attributes(screen.c, focused, 0x800, [PROPERTY_EVENTS]) }
+        screen.focused = focused
+    }
+    if focused == 0 { return false }
+    screen.values(focused, screen.window_state, ATOM, 64).contains(screen.fullscreen_state)
+}
+
+/// Open the toast window. It stays out of the window manager's hands and takes no focus.
+pub fn Screen.show_window(mut screen: Screen, x: i64, y: i64, width: i64, height: i64)
+    needs { Xcb, Heap, std.Unsafe }
+{
+    let c = screen.c
+    let window = Xcb.id(c)
+    let events: u32 = 0x4 | 0x8 | 0x20 | 0x40 | 0x8000
+    let _ = Xcb.window(
+        c, 32, window, screen.root, x.to_i16(), y.to_i16(), width.to_u16(), height.to_u16(), 0, 1, screen.visual,
+        0x2 | 0x8 | 0x200 | 0x800 | 0x2000, [0, 0, 1, events, screen.colormap],
+    )
+    let _ = Xcb.set_property(c, 0, window, WM_CLASS, STRING, 8, 24, b"nih-notifyd\x00nih-notifyd\x00")
+    let shadow = screen.atom("_COMPTON_SHADOW")
+    let _ = Xcb.set_property(c, 0, window, shadow, CARDINAL, 32, 1, b"\x00\x00\x00\x00")
+    let kind = screen.atom("_NET_WM_WINDOW_TYPE_NOTIFICATION")
+    let kind_bytes: Vec<u8> = []
+    for shift in [0u32, 8, 16, 24] { kind_bytes.push(((kind >> shift) & 255).to_u8()) }
+    let _ = Xcb.set_property(c, 0, window, screen.atom("_NET_WM_WINDOW_TYPE"), ATOM, 32, 1, kind_bytes)
+    let gc = Xcb.id(c)
+    let _ = Xcb.gc(c, gc, window, 0, 0)
+    screen.window = window
+    screen.gc = gc
+    screen.window_width = width
+    screen.cursor = 0
+    screen.input = Box { left: -1, top: -1, right: -1, bottom: -1 }
+    screen.set_input(NO_BOX)
+    let _ = Xcb.map(c, window)
+}
+
+/// Make only this part of the window react to the pointer; the rest lets it through.
+pub fn Screen.set_input(mut screen: Screen, area: Box) needs { Xcb } {
+    if screen.window == 0 || screen.input == area { return }
+    screen.input = area
+    let boxes: Vec<u16> = [area.left.to_u16(), area.top.to_u16(), area.width().to_u16(), area.height().to_u16()]
+    let _ = Xcb.shape(screen.c, 0, 2, 0, screen.window, 0, 0, 1, boxes)
+}
+
+/// Show a hand for the pointer over the window, or the usual arrow.
+pub fn Screen.point(mut screen: Screen, hand: bool) needs { Xcb } {
+    if screen.window == 0 { return }
+    if screen.arrow == 0 {
+        let cursors: u64 = 0
+        if Xcb.cursors(screen.c, screen.screen, mut cursors) < 0 { return }
+        screen.arrow = Xcb.cursor(cursors, c"left_ptr")
+        screen.hand = Xcb.cursor(cursors, c"pointer")
+        if screen.hand == 0 { screen.hand = Xcb.cursor(cursors, c"hand2") }
+        Xcb.free_cursors(cursors)
+    }
+    let cursor = if hand { screen.hand } else { screen.arrow }
+    if cursor == screen.cursor { return }
+    screen.cursor = cursor
+    let _ = Xcb.set_attributes(screen.c, screen.window, 0x4000, [cursor])
+}
+
+/// Copy the rows of the canvas from `top` to `bottom` to the window.
+pub fn Screen.present(screen: Screen, canvas: Canvas, top: i64, bottom: i64) needs { Xcb } {
+    if screen.window == 0 || top >= bottom { return }
+    let stride = canvas.width * 4
+    let most = std.num.max((Xcb.largest_request(screen.c).to_i64() * 4 - 64) / stride, 1)
+    let y = top
+    while y < bottom {
+        let rows = std.num.min(most, bottom - y)
+        let data = canvas.pixels[(y * canvas.width).to_u64()..((y + rows) * canvas.width).to_u64()]
+        let _ = Xcb.put(
+            screen.c, 2, screen.window, screen.gc, canvas.width.to_u16(), rows.to_u16(), 0, y.to_i16(), 0, 32,
+            (rows * stride).to_u32(), data,
+        )
+        y += rows
+    }
+    let _ = Xcb.flush(screen.c)
+}
+
+pub fn Screen.close_window(mut screen: Screen) needs { Xcb } {
+    if screen.window == 0 { return }
+    let _ = Xcb.free_gc(screen.c, screen.gc)
+    let _ = Xcb.destroy(screen.c, screen.window)
+    let _ = Xcb.flush(screen.c)
+    screen.window = 0
+}
+
+/// The next thing that happened, or nothing when all of it has been read.
+pub fn Screen.next_event(screen: Screen) -> Option<ScreenEvent> needs { Xcb, Heap, std.Unsafe } {
+    let event = Xcb.next_event(screen.c)
+    if event == 0 { return .None }
+    let kind = peek<u8>(event) & 0x7f
+    let detail = peek<u8>(event + 1)
+    let window = peek<u32>(event + 4)
+    let x = peek<i16>(event + 24).to_i64()
+    let y = peek<i16>(event + 26).to_i64()
+    let out: ScreenEvent = match kind {
+        4 => .Pressed { x, y, button: detail },
+        5 => .Released { x, y, button: detail },
+        6 => .Moved { x, y },
+        8 => .Left,
+        12 => {
+            let left = peek<u16>(event + 8).to_i64()
+            let top = peek<u16>(event + 10).to_i64()
+            let right = left + peek<u16>(event + 12).to_i64()
+            let bottom = top + peek<u16>(event + 14).to_i64()
+            if window == screen.window { .Exposed { area: Box { left, top, right, bottom } } } else { .Other }
+        }
+        28 => .PropertyChanged { window, name: peek<u32>(event + 8) },
+        _ => .Other,
+    }
+    Heap.free(event)
+    .Some(out)
+}

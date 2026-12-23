@@ -1,0 +1,334 @@
+namespace nih.notifyd
+
+/// libdbus: the session bus.
+pub extern service Dbus {
+    fn connect(kind: i32, mut error: BusError) -> u64 = "dbus_bus_get_private";
+    fn exit_on_disconnect(bus: u64, exit: u32) = "dbus_connection_set_exit_on_disconnect";
+    fn request_name(bus: u64, name: std.ffi.CStr, flags: u32, mut error: BusError) -> i32 = "dbus_bus_request_name";
+    fn descriptor(bus: u64, mut descriptor: i32) -> u32 = "dbus_connection_get_unix_fd";
+    fn read_write(bus: u64, timeout: i32) -> u32 = "dbus_connection_read_write";
+    fn next(bus: u64) -> u64 = "dbus_connection_pop_message";
+    fn status(bus: u64) -> i32 = "dbus_connection_get_dispatch_status";
+    fn send(bus: u64, message: u64, serial: u64) -> u32 = "dbus_connection_send";
+    fn flush(bus: u64) = "dbus_connection_flush";
+    fn unref(message: u64) = "dbus_message_unref";
+    fn kind(message: u64) -> i32 = "dbus_message_get_type";
+    fn path(message: u64) -> u64 = "dbus_message_get_path";
+    fn interface(message: u64) -> u64 = "dbus_message_get_interface";
+    fn member(message: u64) -> u64 = "dbus_message_get_member";
+    fn signature(message: u64) -> u64 = "dbus_message_get_signature";
+    fn no_reply(message: u64) -> u32 = "dbus_message_get_no_reply";
+    fn answer(call: u64) -> u64 = "dbus_message_new_method_return";
+    fn refusal(call: u64, name: std.ffi.CStr, text: std.ffi.CStr) -> u64 = "dbus_message_new_error";
+    fn signal(path: std.ffi.CStr, interface: std.ffi.CStr, name: std.ffi.CStr) -> u64 = "dbus_message_new_signal";
+    fn read(message: u64, mut at: BusIter) -> u32 = "dbus_message_iter_init";
+    fn step(mut at: BusIter) -> u32 = "dbus_message_iter_next";
+    fn arg_kind(mut at: BusIter) -> i32 = "dbus_message_iter_get_arg_type";
+    fn item_kind(mut at: BusIter) -> i32 = "dbus_message_iter_get_element_type";
+    fn enter(mut at: BusIter, mut inner: BusIter) = "dbus_message_iter_recurse";
+    fn basic(mut at: BusIter, mut value: u64) = "dbus_message_iter_get_basic";
+    fn bytes(mut at: BusIter, mut address: u64, mut count: i32) = "dbus_message_iter_get_fixed_array";
+    fn write(message: u64, mut at: BusIter) = "dbus_message_iter_init_append";
+    fn put(mut at: BusIter, kind: i32, mut value: u64) -> u32 = "dbus_message_iter_append_basic";
+    fn open(mut at: BusIter, kind: i32, signature: std.ffi.CStr, mut inner: BusIter) -> u32 = "dbus_message_iter_open_container";
+    fn close(mut at: BusIter, mut inner: BusIter) -> u32 = "dbus_message_iter_close_container";
+    fn open_group(mut at: BusIter, kind: i32, signature: u64, mut inner: BusIter) -> u32 = "dbus_message_iter_open_container";
+    fn machine_id() -> u64 = "dbus_get_local_machine_id";
+    fn free(memory: u64) = "dbus_free";
+    fn method(name: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, member: std.ffi.CStr) -> u64 = "dbus_message_new_method_call";
+    fn ask(bus: u64, message: u64, timeout: i32, mut error: BusError) -> u64 = "dbus_connection_send_with_reply_and_block";
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BusError {
+    name: u64
+    message: u64
+    flags: u64
+    padding: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BusIter {
+    fields: [u64; 9]
+}
+
+pub fn no_iter() -> BusIter { BusIter { fields: [0; 9] } }
+
+priv const SESSION: i32 = 0
+/// Neither wait for the name nor let another daemon take it over.
+priv const DO_NOT_QUEUE: u32 = 4
+priv const METHOD_CALL: i32 = 1
+
+priv const PATH: str = "/org/freedesktop/Notifications"
+pub const OBJECT: std.ffi.CStr = c"/org/freedesktop/Notifications"
+
+pub const VERSION: str = "0.5.0"
+
+/// Why a notification went away, as `NotificationClosed` reports it.
+@derive(Copy, Eq, std.Show)
+pub enum CloseReason {
+    Expired
+    Dismissed
+    /// Closed by a `CloseNotification` call.
+    Closed
+}
+
+pub fn CloseReason.code(reason: CloseReason) -> u32 {
+    match reason {
+        .Expired => 1,
+        .Dismissed => 2,
+        .Closed => 3,
+    }
+}
+
+pub fn CloseReason.name(reason: CloseReason) -> str {
+    match reason {
+        .Expired => "Expired",
+        .Dismissed => "Dismissed",
+        .Closed => "Closed",
+    }
+}
+
+pub struct Bus {
+    /// Zero for `--demo`, which serves nobody and prints what would have been signals.
+    connection: u64
+    pub descriptor: i32
+    last_id: u32
+    lost: bool
+    /// The call whose sender waits for [[Bus.answered]].
+    asking: u64
+    /// What the control interface's properties say.
+    state: State
+}
+
+priv const NOTHING_YET: State = State { pause_level: 0, displayed: 0, waiting: 0, history: 0 }
+
+pub fn connect() -> u64 needs { Dbus, std.Unsafe } fails { Mistake } {
+    let error = no_error()
+    let connection = Dbus.connect(SESSION, mut error)
+    if connection == 0 { fail Mistake { msg: c_text(error.message) } }
+    Dbus.exit_on_disconnect(connection, 0)
+    connection
+}
+
+pub fn no_error() -> BusError { BusError { name: 0, message: 0, flags: 1, padding: 0 } }
+
+/// Own the notification service on the session bus.
+pub fn Bus.serve() -> Bus needs { Dbus, std.Unsafe } fails { Mistake } {
+    let connection = connect()?
+    let error = no_error()
+    let owned = Dbus.request_name(connection, c"org.freedesktop.Notifications", DO_NOT_QUEUE, mut error)
+    if owned < 0 { fail Mistake { msg: c_text(error.message) } }
+    if owned != 1 { fail Mistake { msg: "name already taken on the bus" } }
+    let descriptor: i32 = -1
+    if Dbus.descriptor(connection, mut descriptor) == 0 { fail Mistake { msg: "the connection cannot be waited on" } }
+    Bus { connection, descriptor, last_id: 0, lost: false, asking: 0, state: NOTHING_YET }
+}
+
+/// Stand in for the bus while showing the samples.
+pub fn Bus.demo() -> Bus {
+    Bus { connection: 0, descriptor: -1, last_id: 0, lost: false, asking: 0, state: NOTHING_YET }
+}
+
+pub fn Bus.is_demo(bus: Bus) -> bool { bus.connection == 0 }
+
+/// Take in what arrived and send what is queued, without waiting.
+pub fn Bus.exchange(mut bus: Bus) needs { Dbus } {
+    if !bus.is_demo() && Dbus.read_write(bus.connection, 0) == 0 { bus.lost = true }
+}
+
+pub fn Bus.is_lost(bus: Bus) -> bool { bus.lost }
+
+/// The next request for the daemon; calls it has no part in are answered here.
+pub fn Bus.next(mut bus: Bus) -> Option<BusRequest> needs { Dbus, std.Unsafe } {
+    if bus.is_demo() { return .None }
+    while true {
+        let message = Dbus.next(bus.connection)
+        if message == 0 { return .None }
+        let request: Option<BusRequest> = .None
+        if Dbus.kind(message) == METHOD_CALL {
+            request = bus.handle(message) catch {
+                Refusal { name, why } => {
+                    bus.refuse(message, name, why)
+                    .None
+                }
+            }
+        }
+        if request is .Some(asked) && asked is .Control { .. } {
+            bus.asking = message
+            return request
+        }
+        Dbus.unref(message)
+        if request is .Some(_) { return request }
+    }
+    .None
+}
+
+pub fn Bus.new_id(mut bus: Bus) -> u32 {
+    bus.last_id = if bus.last_id == std.u32.MAX { 1 } else { bus.last_id + 1 }
+    bus.last_id
+}
+
+pub fn Bus.reply(bus: Bus, call: u64, reply: u64) needs { Dbus } {
+    if reply == 0 { return }
+    if Dbus.no_reply(call) == 0 { let _ = Dbus.send(bus.connection, reply, 0) }
+    Dbus.unref(reply)
+}
+
+pub fn Bus.refuse(bus: Bus, call: u64, error: str, text: str) needs { Dbus } {
+    provide { std.mem.Arena } {
+        let name = c_string("org.freedesktop.DBus.Error.$error")
+        let reason = c_string(text)
+        bus.reply(call, Dbus.refusal(call, name, reason))
+    }
+}
+
+pub fn Bus.emit(bus: Bus, message: u64) needs { Dbus } {
+    let _ = Dbus.send(bus.connection, message, 0)
+    Dbus.unref(message)
+}
+
+/// A text as C reads it, up to its first zero byte: D-Bus cannot carry one.
+pub fn c_string(text: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    let end = text.find("\x00") ?? text.len()
+    std.ffi.CStr.from_str(text[0..end]) catch { std.Malformed { .. } => c"" }
+}
+
+pub fn put_u32(mut at: BusIter, value: u32) needs { Dbus } {
+    let slot = value.to_u64()
+    let _ = Dbus.put(mut at, 'u', mut slot)
+}
+
+pub fn put_text(mut at: BusIter, text: str) needs { Dbus } {
+    provide { std.mem.Arena } {
+        let slot = c_string(text).as_ptr()
+        let _ = Dbus.put(mut at, 's', mut slot)
+    }
+}
+
+priv fn put_texts(mut at: BusIter, texts: [str]) needs { Dbus } {
+    let inner = no_iter()
+    let _ = Dbus.open(mut at, 'a', c"s", mut inner)
+    for text in texts { put_text(mut inner, text) }
+    let _ = Dbus.close(mut at, mut inner)
+}
+
+/// The number at `at`, stepping past it.
+pub fn take_basic(mut at: BusIter) -> u64 needs { Dbus } {
+    let value: u64 = 0
+    Dbus.basic(mut at, mut value)
+    let _ = Dbus.step(mut at)
+    value
+}
+
+priv fn take_i32(mut at: BusIter) -> i32 needs { Dbus } {
+    let bits = (take_basic(mut at) & 0xffffffff).to_i64()
+    (if bits > 0x7fffffff { bits - 0x100000000 } else { bits }).to_i32()
+}
+
+pub fn take_text(mut at: BusIter) -> str needs { Dbus, std.Unsafe } { c_text(take_basic(mut at)) }
+
+/// The arguments of `Notify` after the first two.
+priv fn take_request(mut at: BusIter, app_name: str) -> Request needs { Dbus, std.Unsafe } {
+    let app_icon = take_text(mut at)
+    let summary = take_text(mut at)
+    let body = take_text(mut at)
+    let actions: Vec<str> = []
+    let inner = no_iter()
+    Dbus.enter(mut at, mut inner)
+    while Dbus.arg_kind(mut inner) == 's' { actions.push(take_text(mut inner)) }
+    let _ = Dbus.step(mut at)
+    let hints: Vec<Hint> = []
+    Dbus.enter(mut at, mut inner)
+    while Dbus.arg_kind(mut inner) == 'e' {
+        let entry = no_iter()
+        Dbus.enter(mut inner, mut entry)
+        let name = take_text(mut entry)
+        let boxed = no_iter()
+        Dbus.enter(mut entry, mut boxed)
+        if take_hint(mut boxed) is .Some(value) { hints.push(Hint { name, value: value.clone() }) }
+        let _ = Dbus.step(mut inner)
+    }
+    let _ = Dbus.step(mut at)
+    Request { app_name: app_name.clone(), app_icon, summary, body, actions, hints, expire_timeout: take_i32(mut at) }
+}
+
+priv fn take_hint(mut at: BusIter) -> Option<HintValue> needs { Dbus, std.Unsafe } {
+    match Dbus.arg_kind(mut at) {
+        'y' => .Some(.Byte { v: (take_basic(mut at) & 255).to_u8() }),
+        'b' => .Some(.Flag { v: (take_basic(mut at) & 0xffffffff) != 0 }),
+        'i' => .Some(.Signed { v: take_i32(mut at) }),
+        'u' => .Some(.Unsigned { v: (take_basic(mut at) & 0xffffffff).to_u32() }),
+        's' => .Some(.Text { v: take_text(mut at) }),
+        'r' => {
+            let inner = no_iter()
+            Dbus.enter(mut at, mut inner)
+            if take_picture(mut inner) is .Some(picture) { .Some(.Picture { v: picture.clone() }) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// An image as `(iiibiiay)`: width, height, bytes a row, alpha, bits a sample, channels, pixels.
+priv fn take_picture(mut at: BusIter) -> Option<RawImage> needs { Dbus, std.Unsafe } {
+    let numbers: Vec<i32> = []
+    let kinds: [u8] = "iiibii"
+    for kind in kinds {
+        if Dbus.arg_kind(mut at) != kind.to_i32() { return .None }
+        numbers.push(take_i32(mut at))
+    }
+    if Dbus.arg_kind(mut at) != 'a' || Dbus.item_kind(mut at) != 'y' { return .None }
+    let inner = no_iter()
+    Dbus.enter(mut at, mut inner)
+    let address: u64 = 0
+    let count: i32 = 0
+    Dbus.bytes(mut inner, mut address, mut count)
+    let data: Vec<u8> = Vec.with_capacity(count.to_u64())
+    for i in 0..count.to_u64() { data.push(peek<u8>(address + i)) }
+    .Some(RawImage {
+        width: numbers[0],
+        height: numbers[1],
+        rowstride: numbers[2],
+        bits_per_sample: numbers[4],
+        channels: numbers[5],
+        data,
+    })
+}
+
+/// Send what is queued.
+pub fn Bus.flush(bus: Bus) needs { Dbus } { if !bus.is_demo() { Dbus.flush(bus.connection) } }
+
+/// Whether messages were taken in that `next` has not returned yet.
+pub fn Bus.has_more(bus: Bus) -> bool needs { Dbus } { !bus.is_demo() && Dbus.status(bus.connection) == 0 }
+
+/// Name of this machine's installation of D-Bus.
+pub fn machine_id() -> str needs { Dbus, std.Unsafe } {
+    let address = Dbus.machine_id()
+    if address == 0 { return "" }
+    let id = c_text(address)
+    Dbus.free(address)
+    id
+}
+
+pub fn put_i64(mut at: BusIter, value: i64) needs { Dbus } {
+    let slot = value.to_u64()
+    let _ = Dbus.put(mut at, 'x', mut slot)
+}
+
+pub fn put_flag(mut at: BusIter, value: bool) needs { Dbus } {
+    let slot: u64 = if value { 1 } else { 0 }
+    let _ = Dbus.put(mut at, 'b', mut slot)
+}
+
+/// A flag or number as a variant.
+pub fn put_boxed(mut at: BusIter, kind: i32, value: u32) needs { Dbus } {
+    let boxed = no_iter()
+    let _ = Dbus.open(mut at, 'v', if kind == 'b' { c"b" } else { c"u" }, mut boxed)
+    let slot = value.to_u64()
+    let _ = Dbus.put(mut boxed, kind, mut slot)
+    let _ = Dbus.close(mut at, mut boxed)
+}
+
+pub fn take_u32(mut at: BusIter) -> u32 needs { Dbus } { (take_basic(mut at) & 0xffffffff).to_u32() }

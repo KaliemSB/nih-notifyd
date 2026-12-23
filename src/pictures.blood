@@ -1,0 +1,150 @@
+namespace nih.notifyd
+
+/// Largest picture file read, in bytes: any program can name a file, also one without an end.
+priv const FILE_LIMIT: u64 = 134217728
+
+/// The square a picture is shrunk to, `side` pixels wide, or none when it cannot be read.
+pub fn Image.square(picture: Image, side: u64) -> Option<image.Image> needs { std.sys.Fs } {
+    match picture {
+        .Pixels { width, height, bgra } => {
+            let rgba: Vec<u8> = Vec.with_capacity(bgra.len())
+            for i in 0..width * height {
+                rgba.push(bgra[i * 4 + 2])
+                rgba.push(bgra[i * 4 + 1])
+                rgba.push(bgra[i * 4])
+                rgba.push(bgra[i * 4 + 3])
+            }
+            shrunk(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: rgba }, side)
+        }
+        .File { path } => {
+            let file = std.sys.Fs.read_regular_bounded(path, FILE_LIMIT) catch { std.sys.IoError { .. } => return .None }
+            let bytes = file.view_of()
+            if image.probe(bytes, image.Caps.default()) is .Some(header) { return raster(bytes, header, side) }
+            if read_other_format(bytes) is .Some(whole) { return shrunk(whole, side) }
+            vector(bytes, side)
+        }
+    }
+}
+
+/// Keep of a picture sent with a notification only what a toast shows of it.
+pub fn Image.reduced(picture: Image, side: u64) -> Image needs { std.sys.Fs } {
+    if picture is .File { .. } { return picture.clone() }
+    let small = picture.square(side) ?? return picture.clone()
+    let bgra: Vec<u8> = Vec.with_capacity(small.pixels.len())
+    for i in 0..side * side {
+        bgra.push(small.pixels[i * 4 + 2])
+        bgra.push(small.pixels[i * 4 + 1])
+        bgra.push(small.pixels[i * 4])
+        bgra.push(small.pixels[i * 4 + 3])
+    }
+    Image.Pixels { width: side, height: side, bgra }
+}
+
+/// Decode a picture file. A large JPEG is decoded at a fraction of its size.
+priv fn raster(bytes: [u8], header: image.Header, side: u64) -> Option<image.Image> {
+    let least = std.num.min(header.w, header.h).to_u64()
+    if header.format == .Jpeg {
+        let eighths: u32 = 8
+        for smaller in [4u32, 2, 1] {
+            if least * smaller.to_u64() / 8 >= side { eighths = smaller }
+        }
+        let small = image.jpeg_decode_with(bytes, image.Caps.default(), image.JpegOptions { scale: eighths }) catch {
+            _ => return .None,
+        }
+        return shrunk(small, side)
+    }
+    let whole = image.decode(bytes, image.Caps.default()) catch { _ => return .None }
+    shrunk(whole, side)
+}
+
+/// Draw a vector picture so that it covers the square.
+priv fn vector(bytes: [u8], side: u64) -> Option<image.Image> {
+    if std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str("<svg")) == bytes.len() { return .None }
+    let natural = svg.probe_svg_viewport(bytes, 0, 0) catch { _ => return .None }
+    if natural.width == 0 || natural.height == 0 { return .None }
+    let least = std.num.min(natural.width, natural.height)
+    let width = (natural.width * side + least / 2) / least
+    let height = (natural.height * side + least / 2) / least
+    let drawn = svg.render(bytes, width, height) catch { _ => return .None }
+    shrunk(image.Image { w: drawn.width.to_u32(), h: drawn.height.to_u32(), pixels: drawn.pixels }, side)
+}
+
+/// The middle of a picture, scaled to a square.
+priv fn shrunk(move source: image.Image, side: u64) -> Option<image.Image> {
+    let least = std.num.min(source.w, source.h)
+    if least == 0 || side == 0 { return .None }
+    let middle = if source.w == source.h { source } else { cropped(source, least.to_u64()) }
+    let result = image.resample(middle, side.to_u32(), side.to_u32(), .Bilinear) catch { _ => return .None }
+    .Some(result)
+}
+
+priv fn cropped(source: image.Image, least: u64) -> image.Image {
+    let width = source.w.to_u64()
+    let left = (width - least) / 2
+    let top = (source.h.to_u64() - least) / 2
+    let pixels: Vec<u8> = Vec.with_capacity(least * least * 4)
+    for y in 0..least {
+        let from = ((top + y) * width + left) * 4
+        for i in from..from + least * 4 { pixels.push(source.pixels[i]) }
+    }
+    image.Image { w: least.to_u32(), h: least.to_u32(), pixels }
+}
+
+/// A picture ready to draw, with its corners rounded.
+pub fn Image.rounded(picture: Image, side: u64, radius: f64) -> Option<GlyphImage> needs { std.sys.Fs } {
+    let square = picture.square(side) ?? return .None
+    let round = std.f64.min(radius, side.to_f64() / 2.0)
+    let data: Vec<u8> = Vec.with_capacity(side * side * 4)
+    for y in 0..side {
+        let dy = beyond(y.to_i64(), 0, side.to_i64())
+        for x in 0..side {
+            let at = (y * side + x) * 4
+            let covered = saturate(0.5 - edge_distance(beyond(x.to_i64(), 0, side.to_i64()), dy, round))
+            let alpha = (square.pixels[at + 3].to_f64() * covered + 0.5).to_u64()
+            for channel in [2u64, 1, 0] { data.push(((square.pixels[at + channel].to_u64() * alpha + 127) / 255).to_u8()) }
+            data.push(alpha.to_u8())
+        }
+    }
+    .Some(GlyphImage { left: 0, top: 0, width: side, height: side, color: true, data })
+}
+
+/// The icons toasts are drawn with, from Lucide.
+@derive(Copy, Eq, std.Hash, std.Show)
+pub enum Icon {
+    Close
+    Success
+    Info
+    Warning
+    Error
+    Loading
+}
+
+pub fn Kind.icon(kind: Kind) -> Icon {
+    match kind {
+        .Success => .Success,
+        .Info => .Info,
+        .Warning => .Warning,
+        .Error => .Error,
+        .Loading => .Loading,
+    }
+}
+
+priv fn Icon.shapes(icon: Icon) -> str {
+    match icon {
+        .Close => "<path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/>",
+        .Success => "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"m16 9-5.5 5.5L8 12\"/>",
+        .Info => "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 16v-4\"/><path d=\"M12 8h.01\"/>",
+        .Warning => "<path d=\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3\"/><path d=\"M12 9v4\"/><path d=\"M12 17h.01\"/>",
+        .Error => "<path d=\"m15 9-6 6\"/><path d=\"M2.586 16.726A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688A2 2 0 0 1 8.688 2h6.624a2 2 0 0 1 1.414.586l4.688 4.688A2 2 0 0 1 22 8.688v6.624a2 2 0 0 1-.586 1.414l-4.688 4.688a2 2 0 0 1-1.414.586H8.688a2 2 0 0 1-1.414-.586z\"/><path d=\"m9 9 6 6\"/>",
+        .Loading => "<path d=\"M21 12a9 9 0 1 1-6.219-8.56\"/>",
+    }
+}
+
+/// The coverage of an icon `side` pixels wide, turned clockwise by `degrees`.
+pub fn Icon.image(icon: Icon, side: u64, degrees: f64) -> Option<GlyphImage> {
+    let document = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><g transform=\"rotate($degrees 12 12)\">${icon.shapes()}</g></svg>"
+    let drawn = svg.render(std.bytes.of_str(document), side, side) catch { _ => return .None }
+    let data: Vec<u8> = Vec.with_capacity(side * side)
+    for i in 0..side * side { data.push(drawn.pixels[i * 4 + 3]) }
+    .Some(GlyphImage { left: 0, top: 0, width: side, height: side, color: false, data })
+}

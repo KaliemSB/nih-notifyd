@@ -1,0 +1,105 @@
+namespace nih.notifyd
+
+/// Space to keep clear along each edge, in pixels.
+@derive(Copy, Eq, std.Show, std.Default)
+pub struct Insets {
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+    pub left: f64
+}
+
+pub fn Insets.uniform(value: f64) -> Insets { Insets { top: value, right: value, bottom: value, left: value } }
+
+/// Read one to four numbers in the order CSS reads `margin`.
+pub fn Insets.from_css(text: str) -> Option<Insets> {
+    let values: Vec<f64> = []
+    for part in std.text.split(text.replace(",", " "), " ") {
+        if part.len() == 0 { continue }
+        values.push(number(if part.ends_with("px") { part[0..part.len() - 2].clone() } else { part.clone() })?)
+    }
+    Insets.from_sides(values)
+}
+
+/// From one to four sizes, none negative, in the order of CSS `margin`.
+pub fn Insets.from_sides(values: Vec<f64>) -> Option<Insets> {
+    for value in values {
+        if !value.is_finite() || value < 0.0 { return .None }
+    }
+    match values.len() {
+        1 => .Some(Insets.uniform(values[0])),
+        2 => .Some(Insets { top: values[0], right: values[1], bottom: values[0], left: values[1] }),
+        3 => .Some(Insets { top: values[0], right: values[1], bottom: values[2], left: values[1] }),
+        4 => .Some(Insets { top: values[0], right: values[1], bottom: values[2], left: values[3] }),
+        _ => .None,
+    }
+}
+
+/// A rectangle in X screen coordinates.
+@derive(Copy, Eq, std.Show)
+pub struct Area {
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+}
+
+/// The stretch of a screen edge a strut covers, both ends included.
+@derive(Copy, Eq, std.Show)
+pub struct Stretch {
+    pub from: i64
+    pub to: i64
+}
+
+/// One window's `_NET_WM_STRUT_PARTIAL`: how far it reaches in from each edge of the whole X screen, and which stretch of it.
+@derive(Copy, Eq, std.Show)
+pub struct Strut {
+    pub left: i64
+    pub right: i64
+    pub top: i64
+    pub bottom: i64
+    pub left_span: Stretch
+    pub right_span: Stretch
+    pub top_span: Stretch
+    pub bottom_span: Stretch
+}
+
+/// From the property's 12 values, or the 4 of the older `_NET_WM_STRUT`, whose struts span their whole edge.
+pub fn Strut.from_values(values: Vec<u32>) -> Option<Strut> {
+    if values.len() < 4 { return .None }
+    .Some(Strut {
+        left: values[0].to_i64(),
+        right: values[1].to_i64(),
+        top: values[2].to_i64(),
+        bottom: values[3].to_i64(),
+        left_span: stretch(values, 4),
+        right_span: stretch(values, 6),
+        top_span: stretch(values, 8),
+        bottom_span: stretch(values, 10),
+    })
+}
+
+priv fn stretch(values: Vec<u32>, at: u64) -> Stretch {
+    if values.len() < at + 2 { return Stretch { from: 0, to: std.i64.MAX } }
+    Stretch { from: values[at].to_i64(), to: values[at + 1].to_i64() }
+}
+
+priv fn Stretch.crosses(span: Stretch, from: i64, length: i64) -> bool { span.from < from + length && span.to >= from }
+
+priv fn deeper(inset: f64, reach: i64, depth: i64, applies: bool) -> f64 {
+    if applies && reach > 0 && depth > 0 { std.f64.max(inset, depth.to_f64()) } else { inset }
+}
+
+/// How much of each edge of `area` is reserved by `struts`, which are measured from the edges of the whole X screen.
+pub fn reserved(struts: Vec<Strut>, screen_width: i64, screen_height: i64, area: Area) -> Insets {
+    let insets = Insets.uniform(0.0)
+    for s in struts {
+        let right_edge = area.x + area.width - (screen_width - s.right)
+        let bottom_edge = area.y + area.height - (screen_height - s.bottom)
+        insets.top = deeper(insets.top, s.top, s.top - area.y, s.top_span.crosses(area.x, area.width))
+        insets.bottom = deeper(insets.bottom, s.bottom, bottom_edge, s.bottom_span.crosses(area.x, area.width))
+        insets.left = deeper(insets.left, s.left, s.left - area.x, s.left_span.crosses(area.y, area.height))
+        insets.right = deeper(insets.right, s.right, right_edge, s.right_span.crosses(area.y, area.height))
+    }
+    insets
+}

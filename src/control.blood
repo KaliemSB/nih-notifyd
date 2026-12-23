@@ -1,0 +1,59 @@
+namespace nih.notifyd
+
+/// The pause level `set-paused true` sets: nothing gets through.
+pub const PAUSED: u32 = 100
+
+/// What the user asks for, through `nih-notifyctl`, the bus or a signal.
+@derive(Eq, std.Show)
+pub enum Control {
+    CloseLast
+    CloseAll
+    /// Invoke an action; `id` 0 means the newest notification shown.
+    Action { id: u32, key: str }
+    /// Show a notification from history again; `id` 0 means the most recent.
+    HistoryPop { id: u32 }
+    HistoryRemove { id: u32 }
+    HistoryClear
+    HistoryList
+    SetPauseLevel { level: u32 }
+    /// Enable or disable a rule, or toggle it when `enabled` is nothing.
+    RuleEnable { name: str, enabled: Option<bool> }
+    RuleList
+    Reload
+}
+
+/// What came of a request.
+@derive(Eq, std.Show)
+pub enum Answer {
+    Done
+    History { entries: Vec<HistoryEntry> }
+    RuleSet { enabled: bool }
+    Rules { rules: Vec<RuleState> }
+    Failed { why: str }
+}
+
+@derive(Eq, std.Show)
+pub struct HistoryEntry {
+    pub id: u32
+    pub app_name: str
+    pub summary: str
+    pub body: str
+    pub urgency: str
+    /// Seconds since 1970.
+    pub received: i64
+}
+
+@derive(Eq, std.Show)
+pub struct RuleState {
+    pub name: str
+    pub enabled: bool
+}
+
+/// Figures other programs can read at any time, such as a status bar.
+@derive(Copy, Eq, std.Show)
+pub struct State {
+    pub pause_level: u32
+    pub displayed: u32
+    pub waiting: u32
+    pub history: u32
+}

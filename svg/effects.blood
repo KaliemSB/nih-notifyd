@@ -1,0 +1,496 @@
+/// Clip paths, masks, patterns, embedded pictures and filters, each drawn on a layer of its own that is changed before it is laid down.
+namespace svg
+
+/// How far a walk over the document goes, and what it does with the element it starts at.
+@derive(Copy, Eq)
+priv enum Entry {
+    /// Everything up to the end of the enclosing element.
+    Siblings
+    /// One element, as if it stood here.
+    Element
+    /// One element without its own opacity, clip path, mask and filter.
+    Bare
+    /// What a clip path, mask or pattern holds.
+    Content
+}
+
+/// Results of filter steps kept by name, at most.
+priv const MAX_RESULTS: u64 = 64
+priv const MAX_TILE: f64 = 2048.0
+priv const MAX_BOUNDS_DEPTH: u64 = 16
+
+/// The id in a value such as `url(#a)`.
+priv fn reference(data: [u8], v: Span) -> Option<Span> {
+    if parse_paint(data, v) is .Some(paint) && paint is .Url(id) { return .Some(id) }
+    .None
+}
+
+pub fn RenderState.has_effects(st: RenderState) -> bool {
+    st.clip is .Some(_) || st.mask is .Some(_) || st.filter is .Some(_)
+}
+
+/// The event after the end of the element that opens at `at`.
+priv fn element_end(events: [XmlEvent], at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < events.len {
+        match events[i] {
+            .Open { self_close, .. } => if !self_close { depth += 1 },
+            .Close { .. } => depth = depth.saturating_sub(1),
+        }
+        i += 1
+        if depth == 0 { break }
+    }
+    i
+}
+
+/// The attributes of the element that opens at `at`, when it is a `tag`.
+priv fn attrs_of(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], at: u64, tag: str) -> Option<Range2> {
+    let .Open { name, attr_start, attr_len: count, .. } = events[at] else { return .None }
+    if !span_eq(data, local_name(data, name), tag) { return .None }
+    .Some(Range2 { from: attr_start, to: attr_start + count })
+}
+
+@derive(Copy)
+priv struct Range2 {
+    from: u64
+    to: u64
+}
+
+/// A property of an element, from its style or else its attribute.
+priv fn property(data: [u8], attrs: [XmlAttr], name: str) -> Option<Span> {
+    if find_attr(data, attrs, "style") is .Some(style) {
+        let styles: Vec<XmlAttr> = []
+        parse_style_into(data, style, mut styles)
+        for declaration in styles {
+            if span_eq(data, declaration.name, name) { return .Some(trim_span(data, declaration.val)) }
+        }
+    }
+    let raw = find_attr(data, attrs, name)?
+    .Some(trim_span(data, raw))
+}
+
+priv fn attr_is(data: [u8], attrs: [XmlAttr], name: str, value: str) -> bool {
+    if find_attr(data, attrs, name) is .Some(raw) { span_eq(data, trim_span(data, raw), value) } else { false }
+}
+
+priv fn numbers(data: [u8], s: Span) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at = skip_ws(data, s.start, s.end)
+    while parse_f64_at(data, at, s.end) is .Some(pair) {
+        out.push(pair.0)
+        at = skip_ws_comma(data, pair.1, s.end)
+    }
+    out
+}
+
+priv fn number_attr(data: [u8], attrs: [XmlAttr], name: str, fallback: f64) -> f64 {
+    if find_attr(data, attrs, name) is .Some(raw) { parse_f64_span(data, raw, fallback) } else { fallback }
+}
+
+pub fn BBox.width(b: BBox) -> f64 { b.max_x - b.min_x }
+pub fn BBox.height(b: BBox) -> f64 { b.max_y - b.min_y }
+
+/// From fractions of a box to where they are.
+pub fn BBox.transform(b: BBox) -> Transform {
+    Transform { a: b.width(), b: 0.0, c: 0.0, d: b.height(), e: b.min_x, f: b.min_y }
+}
+
+priv fn include_box(mut out: BBox, tf: Transform, b: BBox) {
+    if !b.valid { return }
+    for x in [b.min_x, b.max_x] {
+        for y in [b.min_y, b.max_y] {
+            let p = tf.apply(x, y)
+            bbox_include(mut out, p.x, p.y)
+        }
+    }
+}
+
+/// The box around the shapes of an element, in the coordinates its own children use.
+priv fn bounds_of(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], at: u64, vp: Viewport, depth: u64, ctx: Context,
+) -> BBox {
+    let out = bbox_empty()
+    if depth > MAX_BOUNDS_DEPTH { return out }
+    let path = path_buf_new(16)
+    let entities = std.bytes.Bytes.new()
+    let transforms: Vec<Transform> = [tf_identity()]
+    let end = element_end(events, at)
+    let i = at
+    while i < end {
+        let here = i
+        i += 1
+        match events[here] {
+            .Open { name, self_close, attr_start, attr_len: count } => {
+                let attrs = event_attrs[attr_start..attr_start + count]
+                let tag = local_name(data, name)
+                if here != at && is_non_rendered_container(data, tag) {
+                    i = element_end(events, here)
+                    continue
+                }
+                let tf = transforms[transforms.len() - 1]
+                if here != at && find_attr(data, attrs, "transform") is .Some(own) { tf = tf_mul(tf, parse_transform(data, own)) }
+                if span_eq(data, tag, "use") {
+                    if used_element(data, attrs, ctx) is .Some(target) && target != here {
+                        let own = find_attr(data, event_attrs_at(events, event_attrs, target), "transform")
+                        let shifted = tf_mul(tf, tf_translate(attr_len(data, attrs, "x", vp.ref_w, 0.0), attr_len(data, attrs, "y", vp.ref_h, 0.0)))
+                        if own is .Some(raw) { shifted = tf_mul(shifted, parse_transform(data, raw)) }
+                        include_box(mut out, shifted, bounds_of(data, events, event_attrs, target, vp, depth + 1, ctx))
+                    }
+                } else if span_eq(data, tag, "image") {
+                    let x = attr_len(data, attrs, "x", vp.ref_w, 0.0)
+                    let y = attr_len(data, attrs, "y", vp.ref_h, 0.0)
+                    let w = attr_len(data, attrs, "width", vp.ref_w, 0.0)
+                    let h = attr_len(data, attrs, "height", vp.ref_h, 0.0)
+                    include_box(mut out, tf, BBox { valid: true, min_x: x, min_y: y, max_x: x + w, max_y: y + h })
+                } else if build_shape_into(data, tag, attrs, vp, mut path, mut entities) {
+                    include_box(mut out, tf, path_bbox(path))
+                }
+                if !self_close { transforms.push(tf) }
+            }
+            .Close { .. } => if transforms.len() > 1 { transforms.truncate(transforms.len() - 1) },
+        }
+    }
+    out
+}
+
+priv fn event_attrs_at(events: [XmlEvent], event_attrs: [XmlAttr], at: u64) -> [XmlAttr] from { event_attrs } {
+    if events[at] is .Open { attr_start, attr_len: count, .. } { event_attrs[attr_start..attr_start + count] } else { event_attrs[0..0] }
+}
+
+priv fn used_element(data: [u8], attrs: [XmlAttr], ctx: Context) -> Option<u64> {
+    let target = trim_span(data, find_attr(data, attrs, "href")?)
+    if target.is_empty() || data[target.start] != '#' { return .None }
+    find_id_start(data, ctx.ids.view_of(), ctx.id_index.view_of(), Span { start: target.start + 1, end: target.end })
+}
+
+/// Draw an element on a layer, filter, clip and mask it, and lay it down. False without a layer to spare: it is then drawn plainly.
+priv fn draw_with_effects(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], at: u64, vp: Viewport, base: RenderState, st: RenderState,
+    use_depth: u64, mut canvas: Canvas, mut ctx: Context,
+) -> bool {
+    let opacity = if st.clipping { 1.0 } else { st.group_opacity }
+    if !push_composite_layer(opacity, mut canvas, mut ctx) { return false }
+    render_subtree(data, events, event_attrs, at, .Bare, vp, base, use_depth + 1, mut canvas, mut ctx)
+    let box = bounds_of(data, events, event_attrs, at, vp, 0, ctx)
+    if st.filter is .Some(id) && !st.clipping {
+        if find_id_start(data, ctx.ids.view_of(), ctx.id_index.view_of(), id) is .Some(filter) {
+            run_filter(data, events, event_attrs, filter, vp, st.transform, box, mut canvas)
+        }
+    }
+    if st.clip is .Some(id) {
+        cut_by(data, events, event_attrs, id, "clipPath", vp, st.transform, box, use_depth, mut canvas, mut ctx)
+    }
+    if st.mask is .Some(id) && !st.clipping {
+        cut_by(data, events, event_attrs, id, "mask", vp, st.transform, box, use_depth, mut canvas, mut ctx)
+    }
+    pop_composite_layer(mut canvas, mut ctx)
+    true
+}
+
+/// Keep of a layer what the clip path or mask named `id` lets through.
+priv fn cut_by(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], id: Span, tag: str, vp: Viewport, tf: Transform, box: BBox,
+    use_depth: u64, mut canvas: Canvas, mut ctx: Context,
+) {
+    let at = find_id_start(data, ctx.ids.view_of(), ctx.id_index.view_of(), id) ?? return
+    let range = attrs_of(data, events, event_attrs, at, tag) ?? return
+    if ancestor_contains(ctx, at) { return }
+    let attrs = event_attrs[range.from..range.to]
+    let clips = tag == "clipPath"
+    let relative = attr_is(data, attrs, if clips { "clipPathUnits" } else { "maskContentUnits" }, "objectBoundingBox")
+    let state = default_state()
+    state.transform = if relative { tf_mul(tf, box.transform()) } else { tf }
+    state.clipping = clips
+    let shape = canvas_try_new(canvas.width, canvas.height) catch { _ => return }
+    ancestor_push(mut ctx, at)
+    render_aside(data, events, event_attrs, at, vp, state, use_depth, mut shape, mut ctx)
+    ancestor_pop(mut ctx)
+    let by_alpha = clips || (property(data, attrs, "mask-type") is .Some(kind) && span_eq(data, kind, "alpha"))
+    cut(mut canvas, shape, !by_alpha)
+    if clips { return }
+    let relative_area = !attr_is(data, attrs, "maskUnits", "userSpaceOnUse")
+    keep_area(mut canvas, tf, effect_area(data, attrs, vp, relative_area, box))
+}
+
+/// The area a mask or filter works on: a tenth more than the element's box on each side unless its attributes say otherwise.
+priv fn effect_area(data: [u8], attrs: [XmlAttr], vp: Viewport, relative: bool, box: BBox) -> BBox {
+    if relative {
+        let x = fraction_attr(data, attrs, "x", -0.1)
+        let y = fraction_attr(data, attrs, "y", -0.1)
+        let w = fraction_attr(data, attrs, "width", 1.2)
+        let h = fraction_attr(data, attrs, "height", 1.2)
+        let left = box.min_x + x * box.width()
+        let top = box.min_y + y * box.height()
+        return BBox { valid: box.valid, min_x: left, min_y: top, max_x: left + w * box.width(), max_y: top + h * box.height() }
+    }
+    let x = attr_len(data, attrs, "x", vp.ref_w, -0.1 * vp.ref_w)
+    let y = attr_len(data, attrs, "y", vp.ref_h, -0.1 * vp.ref_h)
+    let w = attr_len(data, attrs, "width", vp.ref_w, 1.2 * vp.ref_w)
+    let h = attr_len(data, attrs, "height", vp.ref_h, 1.2 * vp.ref_h)
+    BBox { valid: true, min_x: x, min_y: y, max_x: x + w, max_y: y + h }
+}
+
+/// A number or percentage, as a fraction.
+priv fn fraction_attr(data: [u8], attrs: [XmlAttr], name: str, fallback: f64) -> f64 {
+    if find_attr(data, attrs, name) is .Some(raw) { parse_length(data, raw, 1.0, fallback) } else { fallback }
+}
+
+/// Clear every pixel outside an area.
+priv fn keep_area(mut canvas: Canvas, tf: Transform, area: BBox) {
+    if !area.valid { return }
+    let device = bbox_empty()
+    include_box(mut device, tf, area)
+    let i: u64 = 0
+    for y in 0..canvas.height {
+        let v = y.to_f64() + 0.5
+        for x in 0..canvas.width {
+            let u = x.to_f64() + 0.5
+            if u < device.min_x || u >= device.max_x || v < device.min_y || v >= device.max_y { put_px_buf(mut canvas.pixels, i, 0u32) }
+            i += 4
+        }
+    }
+}
+
+/// Draw what an element holds on a canvas other than the current one.
+priv fn render_aside(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], at: u64, vp: Viewport, state: RenderState, use_depth: u64,
+    mut onto: Canvas, mut ctx: Context,
+) {
+    let path = std.mem.replace(mut ctx.path, path_buf_new(64))
+    let stroke_path = std.mem.replace(mut ctx.stroke_path, path_buf_new(64))
+    let dirty_min = ctx.dirty_min
+    let dirty_max = ctx.dirty_max
+    render_subtree(data, events, event_attrs, at, .Content, vp, state, use_depth + 1, mut onto, mut ctx)
+    ctx.dirty_min = dirty_min
+    ctx.dirty_max = dirty_max
+    ctx.path = move path
+    ctx.stroke_path = move stroke_path
+}
+
+/// Scale a layer by the coverage of another: its alpha, or how bright it is.
+priv fn cut(mut canvas: Canvas, by: Canvas, bright: bool) {
+    let i: u64 = 0
+    while i + 4 <= canvas.pixels.len() {
+        let keep = by.pixels[i + 3].to_u32()
+        if bright {
+            let light = by.pixels[i].to_u32() * 13927 + by.pixels[i + 1].to_u32() * 46885 + by.pixels[i + 2].to_u32() * 4724
+            keep = std.num.min((light + 32768) >> 16, 255)
+        }
+        if keep < 255 {
+            for c in 0..4 {
+                canvas.pixels[i + c] = ((canvas.pixels[i + c].to_u32() * keep + 127) / 255).to_u8()
+            }
+        }
+        i += 4
+    }
+}
+
+/// Fill a layer from a picture through `inverse`. Beyond its edges the picture repeats, or its outermost pixels go on.
+priv fn paint_sampled(mut canvas: Canvas, source: Canvas, inverse: Transform, repeats: bool) {
+    let out: u64 = 0
+    for y in 0..canvas.height {
+        for x in 0..canvas.width {
+            let p = inverse.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let u = p.x - 0.5
+            let v = p.y - 0.5
+            let left = u.floor()
+            let top = v.floor()
+            let across = u - left
+            let down = v - top
+            let x0 = texel(left, source.width, repeats)
+            let x1 = texel(left + 1.0, source.width, repeats)
+            let y0 = texel(top, source.height, repeats) * source.width
+            let y1 = texel(top + 1.0, source.height, repeats) * source.width
+            for c in 0..4 {
+                let above = source.pixels[(y0 + x0) * 4 + c].to_f64() * (1.0 - across) + source.pixels[(y0 + x1) * 4 + c].to_f64() * across
+                let below = source.pixels[(y1 + x0) * 4 + c].to_f64() * (1.0 - across) + source.pixels[(y1 + x1) * 4 + c].to_f64() * across
+                canvas.pixels[out + c] = std.f64.clamp(above * (1.0 - down) + below * down + 0.5, 0.0, 255.0).to_u8()
+            }
+            out += 4
+        }
+    }
+}
+
+priv fn texel(at: f64, size: u64, repeats: bool) -> u64 {
+    let last = size.to_f64() - 1.0
+    if !repeats { return std.f64.clamp(at, 0.0, last).to_u64() }
+    std.f64.clamp(at - (at / size.to_f64()).floor() * size.to_f64(), 0.0, last).to_u64()
+}
+
+/// Which pixels of a layer a path covers.
+priv fn coverage(like: Canvas, path: PathBuf, tf: Transform, rule: FillRule, mut scratch: RasterScratch) -> Option<Canvas> {
+    let out = canvas_try_new(like.width, like.height) catch { _ => return .None }
+    raster_fill_solid(mut out, path, tf, rule, 0xffffffffu32, mut scratch)
+    .Some(out)
+}
+
+/// How much a transform stretches along each axis.
+pub fn Transform.stretch(t: Transform) -> Pt { Pt { x: (t.a * t.a + t.b * t.b).sqrt(), y: (t.c * t.c + t.d * t.d).sqrt() } }
+
+/// Fill or stroke the current path with the pattern its paint names. Says whether the paint is one.
+priv fn paint_pattern(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], vp: Viewport, st: RenderState, is_fill: bool, opacity: f64,
+    use_depth: u64, mut canvas: Canvas, mut ctx: Context,
+) -> bool {
+    let .Url(id) = (if is_fill { st.fill } else { st.stroke }) else { return false }
+    let at = find_id_start(data, ctx.ids.view_of(), ctx.id_index.view_of(), id) ?? return false
+    if attrs_of(data, events, event_attrs, at, "pattern") is .None { return false }
+    if ancestor_contains(ctx, at) { return true }
+    let chain = pattern_chain(data, events, event_attrs, at, ctx)
+    let box = path_bbox(ctx.path)
+    let relative = !pattern_is(data, events, event_attrs, chain, "patternUnits", "userSpaceOnUse")
+    let area = pattern_area(data, events, event_attrs, chain, vp, relative, box)
+    let place = st.transform
+    if pattern_attr(data, events, event_attrs, chain, "patternTransform") is .Some(raw) {
+        place = tf_mul(place, parse_transform(data, raw))
+    }
+    let inverse = place.invert() ?? return true
+    if !(area.width() > 0.0 && area.height() > 0.0) { return true }
+    let stretch = place.stretch()
+    let across = std.f64.clamp((area.width() * stretch.x).round(), 1.0, MAX_TILE)
+    let down = std.f64.clamp((area.height() * stretch.y).round(), 1.0, MAX_TILE)
+    let to_tile = tf_mul(tf_scale(across / area.width(), down / area.height()), tf_translate(0.0 - area.min_x, 0.0 - area.min_y))
+    let state = default_state()
+    state.transform = to_tile
+    if pattern_attr(data, events, event_attrs, chain, "viewBox") is .Some(raw) && parse_viewbox(data, raw) is .Some(view_box) {
+        let ratio = pattern_attr(data, events, event_attrs, chain, "preserveAspectRatio")
+        let fitted = compute_viewbox_tf(data, ratio, view_box.0, view_box.1, view_box.2, view_box.3, area.width(), area.height())
+        state.transform = tf_mul(to_tile, tf_mul(tf_translate(area.min_x, area.min_y), fitted))
+    } else if pattern_is(data, events, event_attrs, chain, "patternContentUnits", "objectBoundingBox") {
+        state.transform = tf_mul(to_tile, box.transform())
+    }
+    let rule: FillRule = if is_fill { st.fill_rule } else { .NonZero }
+    let covered = if is_fill {
+        coverage(canvas, ctx.path, st.transform, rule, mut ctx.raster_sc)
+    } else {
+        coverage(canvas, ctx.stroke_path, st.transform, rule, mut ctx.raster_sc)
+    }
+    let shape = covered ?? return true
+    let tile = canvas_try_new(across.to_u64(), down.to_u64()) catch { _ => return true }
+    ancestor_push(mut ctx, at)
+    render_aside(data, events, event_attrs, filled_pattern(events, chain), vp, state, use_depth, mut tile, mut ctx)
+    ancestor_pop(mut ctx)
+    if !push_composite_layer(opacity, mut canvas, mut ctx) { return true }
+    paint_sampled(mut canvas, tile, tf_mul(to_tile, inverse), true)
+    cut(mut canvas, shape, false)
+    pop_composite_layer(mut canvas, mut ctx)
+    true
+}
+
+/// A pattern and the ones it takes missing attributes and content from.
+priv fn pattern_chain(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], at: u64, ctx: Context) -> Vec<u64> {
+    let out: Vec<u64> = [at]
+    while used_element(data, event_attrs_at(events, event_attrs, out[out.len() - 1]), ctx) is .Some(next) {
+        if out.contains(next) || attrs_of(data, events, event_attrs, next, "pattern") is .None { break }
+        out.push(next)
+    }
+    out
+}
+
+priv fn pattern_attr(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], chain: Vec<u64>, name: str) -> Option<Span> {
+    for at in chain {
+        if find_attr(data, event_attrs_at(events, event_attrs, at), name) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn pattern_is(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], chain: Vec<u64>, name: str, value: str) -> bool {
+    if pattern_attr(data, events, event_attrs, chain, name) is .Some(raw) { span_eq(data, trim_span(data, raw), value) } else { false }
+}
+
+/// The first pattern of a chain that holds anything.
+priv fn filled_pattern(events: [XmlEvent], chain: Vec<u64>) -> u64 {
+    for at in chain {
+        if element_end(events, at) > at + 2 { return at }
+    }
+    chain[0]
+}
+
+/// The tile of a pattern.
+priv fn pattern_area(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], chain: Vec<u64>, vp: Viewport, relative: bool, box: BBox,
+) -> BBox {
+    let sizes: Vec<f64> = []
+    let whole = [vp.ref_w, vp.ref_h, vp.ref_w, vp.ref_h]
+    let i: u64 = 0
+    for name in ["x", "y", "width", "height"] {
+        let raw = pattern_attr(data, events, event_attrs, chain, name)
+        let size = if raw is .Some(s) { parse_length(data, s, if relative { 1.0 } else { whole[i] }, 0.0) } else { 0.0 }
+        sizes.push(size)
+        i += 1
+    }
+    let left = sizes[0]
+    let top = sizes[1]
+    let w = sizes[2]
+    let h = sizes[3]
+    if relative {
+        left = box.min_x + left * box.width()
+        top = box.min_y + top * box.height()
+        w *= box.width()
+        h *= box.height()
+    }
+    BBox { valid: true, min_x: left, min_y: top, max_x: left + w, max_y: top + h }
+}
+
+/// Draw an `<image>` whose picture is inside the document. Pictures elsewhere are left out.
+priv fn draw_image(data: [u8], attrs: [XmlAttr], vp: Viewport, st: RenderState, opacity: f64, mut canvas: Canvas, mut ctx: Context) {
+    let bytes = embedded(data, attrs) ?? return
+    let header = image.probe(bytes, image.Caps {}) ?? return
+    if header.w == 0 || header.h == 0 { return }
+    let natural_w = header.w.to_f64()
+    let natural_h = header.h.to_f64()
+    let w = attr_len(data, attrs, "width", vp.ref_w, natural_w)
+    let h = attr_len(data, attrs, "height", vp.ref_h, natural_h)
+    if !(w > 0.0 && h > 0.0) { return }
+    let ratio = find_attr(data, attrs, "preserveAspectRatio")
+    let origin = tf_mul(st.transform, tf_translate(attr_len(data, attrs, "x", vp.ref_w, 0.0), attr_len(data, attrs, "y", vp.ref_h, 0.0)))
+    let place = tf_mul(origin, compute_viewbox_tf(data, ratio, 0.0, 0.0, natural_w, natural_h, w, h))
+    let picture = image.decode(bytes, image.Caps {}) catch { _ => return }
+    let stretch = place.stretch()
+    let across = std.f64.clamp((natural_w * stretch.x).ceil(), 1.0, natural_w)
+    let down = std.f64.clamp((natural_h * stretch.y).ceil(), 1.0, natural_h)
+    if across < natural_w || down < natural_h {
+        picture = image.resample(picture, across.to_u32(), down.to_u32(), .Bilinear) catch { _ => return }
+    }
+    let inverse = tf_mul(place, tf_scale(natural_w / across, natural_h / down)).invert() ?? return
+    let slices = ratio is .Some(raw) && std.bytes.find(data, raw.start, raw.end, std.bytes.of_str("slice")) < raw.end
+    let edge = path_buf_new(8)
+    if slices { build_rect_path(mut edge, 0.0, 0.0, w, h, 0.0, 0.0) } else { build_rect_path(mut edge, 0.0, 0.0, natural_w, natural_h, 0.0, 0.0) }
+    let shape = coverage(canvas, edge, if slices { origin } else { place }, .NonZero, mut ctx.raster_sc) ?? return
+    let source = Canvas { width: picture.w.to_u64(), height: picture.h.to_u64(), pixels: [] }
+    let i: u64 = 0
+    while i + 4 <= picture.pixels.len() {
+        let alpha = picture.pixels[i + 3].to_u32()
+        for c in 0..3 { source.pixels.push(((picture.pixels[i + c].to_u32() * alpha + 127) / 255).to_u8()) }
+        source.pixels.push(picture.pixels[i + 3])
+        i += 4
+    }
+    if !push_composite_layer(opacity, mut canvas, mut ctx) { return }
+    paint_sampled(mut canvas, source, inverse, false)
+    cut(mut canvas, shape, false)
+    pop_composite_layer(mut canvas, mut ctx)
+}
+
+/// The file in a `data:` address.
+priv fn embedded(data: [u8], attrs: [XmlAttr]) -> Option<Vec<u8>> {
+    let address = trim_span(data, find_attr(data, attrs, "href")?)
+    if !span_starts_with_lower(data, address, "data:") { return .None }
+    let comma = std.bytes.find_byte(data, address.start, address.end, ',')
+    let marker = std.bytes.of_str(";base64")
+    if comma >= address.end || std.bytes.find(data, address.start, comma, marker) >= comma { return .None }
+    let digits: Vec<u8> = Vec.with_capacity(address.end - comma)
+    let i = comma + 1
+    while i < address.end {
+        let b = data[i]
+        i += 1
+        if b == '&' {
+            i = std.num.min(std.bytes.find_byte(data, i, address.end, ';') + 1, address.end)
+        } else if !is_xml_ws(b) {
+            digits.push(b)
+        }
+    }
+    while digits.len() % 4 != 0 { digits.push('=') }
+    let out = std.enc.base64_decode_vec(digits, .Standard) catch { _ => return .None }
+    .Some(out)
+}

@@ -1,0 +1,66 @@
+namespace nih.notifyd
+
+pub const WIDTH: f64 = 384.0
+pub const GAP: f64 = 12.0
+/// How far each older toast shows from behind the newer one while the stack is collapsed.
+pub const PEEK: f64 = 12.0
+/// Toasts past this index are kept but hidden.
+pub const LIMIT: u64 = 3
+
+/// Position of one toast relative to the corner of the stack.
+@derive(Copy, Eq, std.Show)
+pub struct Geo {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub opacity: f64
+    pub content_opacity: f64
+}
+
+pub fn Geo.lerp(from: Geo, to: Geo, t: f64) -> Geo {
+    Geo {
+        x: std.f64.lerp(from.x, to.x, t),
+        y: std.f64.lerp(from.y, to.y, t),
+        w: std.f64.lerp(from.w, to.w, t),
+        h: std.f64.lerp(from.h, to.h, t),
+        opacity: std.f64.lerp(from.opacity, to.opacity, t),
+        content_opacity: std.f64.lerp(from.content_opacity, to.content_opacity, t),
+    }
+}
+
+pub fn Geo.bottom(geo: Geo) -> f64 { geo.y + geo.h }
+
+/// Lay out toasts by their natural heights, newest first: a column when expanded, else each older one 10% smaller behind the newest.
+pub fn layout(heights: Vec<f64>, expanded: bool) -> Vec<Geo> {
+    let front = heights.get(0) ?? 0.0
+    let offset = 0.0
+    let out: Vec<Geo> = []
+    for index in 0..heights.len() {
+        let height = heights[index]
+        let opacity = if index < LIMIT { 1.0 } else { 0.0 }
+        if expanded {
+            out.push(Geo { x: 0.0, y: offset, w: WIDTH, h: height, opacity, content_opacity: 1.0 })
+            if index < LIMIT { offset += height + GAP }
+        } else {
+            let scale = std.f64.max(1.0 - 0.1 * index.to_f64(), 0.0)
+            let w = WIDTH * scale
+            let h = front * scale
+            out.push(Geo {
+                x: (WIDTH - w) / 2.0,
+                y: front + index.to_f64() * PEEK - h,
+                w,
+                h,
+                opacity,
+                content_opacity: if index == 0 { 1.0 } else { 0.0 },
+            })
+        }
+    }
+    out
+}
+
+/// The web component's `cubic-bezier(0.22, 1, 0.36, 1)`: an ease-out-quint.
+pub fn ease(t: f64) -> f64 {
+    let left = 1.0 - std.f64.clamp(t, 0.0, 1.0)
+    1.0 - left * left * left * left * left
+}

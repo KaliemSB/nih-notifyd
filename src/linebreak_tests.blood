@@ -1,0 +1,48 @@
+namespace nih.notifyd
+
+/// The text with a bar wherever a line may break.
+priv fn broken(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for at in line_breaks(text) {
+        out.push(text[from..at])
+        out.push("|")
+        from = at
+    }
+    out.push(text[from..])
+    out
+}
+
+test "lines break after spaces and hyphens" {
+    assert broken("one two  three") == "one |two  |three"
+    assert broken("well-known fact") == "well-|known |fact"
+    assert broken("a -1 b") == "a |-1 |b"
+    assert broken("a\nb c") == "a\n|b |c"
+}
+
+test "punctuation stays with its word" {
+    assert broken("Hello, world! (really)") == "Hello, |world! |(really)"
+    assert broken("it's \"fine\" now") == "it's |\"fine\" |now"
+    assert broken("wait... what?") == "wait... |what?"
+}
+
+test "numbers are kept whole" {
+    assert broken("paid $1,234.50 or 20%") == "paid |$1,234.50 |or |20%"
+    assert broken("on 12/03/2026 at 9:00") == "on |12/03/2026 |at |9:00"
+}
+
+test "addresses break after slashes" {
+    assert broken("https://x.test/a/b") == "https://|x.test/|a/|b"
+}
+
+test "ideographs and emoji break one by one" {
+    assert broken("日本語。") == "日|本|語。"
+    assert broken("ok 🎉🎉") == "ok |🎉|🎉"
+    assert broken("👩‍💻👍🏽") == "👩‍💻|👍🏽"
+    assert broken("🇧🇷🇵🇹") == "🇧🇷|🇵🇹"
+}
+
+test "characters that forbid a break are obeyed" {
+    assert broken("10\u{a0}km a\u{2060}b") == "10\u{a0}km |a\u{2060}b"
+    assert broken("e\u{301}a \u{301}b") == "e\u{301}a |\u{301}b"
+}

@@ -1,0 +1,251 @@
+namespace nih.notifyd
+
+/// What a setting holds.
+@derive(Copy, Eq)
+pub enum Shape {
+    Text
+    Flag
+    Number
+    Count
+    Level
+    Margin
+    Colors
+    Urgencies
+    Section
+    Sections
+}
+
+pub struct Field {
+    pub name: str
+    pub shape: Shape
+}
+
+/// A configuration file, kept with its text so that a mistake can be shown in it.
+pub struct Document {
+    text: str
+    /// For messages, and the directory relative paths start from.
+    path: str
+    root: toml.Value
+    layout: toml.CstDoc
+}
+
+/// `path: ` in front of a message, or nothing for a text with no path.
+pub fn place_of(path: str) -> str { if path.len() == 0 { "" } else { "$path: " } }
+
+pub fn Document.parse(text: str, path: str) -> Document fails { Mistake } {
+    let root = toml.parse(text) catch { toml.Error { offset, msg, .. } => fail syntax_mistake(text, path, offset, msg) }
+    let layout = toml.parse_cst_bytes_with(text, toml.Spec.V1_1) catch {
+        toml.Error { offset, msg, .. } => fail syntax_mistake(text, path, offset, msg),
+    }
+    Document { text: text.clone(), path: path.clone(), root, layout }
+}
+
+priv fn syntax_mistake(text: str, path: str, offset: u64, msg: str) -> Mistake {
+    Mistake { msg: "${place_of(path)}${framed(text, toml.Span { start: offset, end: offset }, msg)}" }
+}
+
+/// Refuse unknown settings and values of the wrong type, in the order they are written.
+pub fn Document.check(doc: Document, fields: [Field]) fails { Mistake } {
+    doc.check_table(doc.root, fields, [])?
+}
+
+priv fn Document.check_table(doc: Document, table: toml.Value, fields: [Field], path: Vec<toml.AddrPart>) fails { Mistake } {
+    let .Table(entries) = table else { return }
+    for entry in entries {
+        let here = extended(path, entry.key, .None)
+        let shape: Option<Shape> = .None
+        for field in fields {
+            if field.name == entry.key { shape = .Some(field.shape) }
+        }
+        let .Some(wanted) = shape else {
+            let names: Vec<str> = []
+            for field in fields { names.push("`${field.name}`") }
+            fail doc.mistake(here, true, "unknown field `${entry.key}`, expected one of ${std.text.join(names, ", ")}")
+        }
+        doc.check_value(entry.value, wanted, here)?
+    }
+}
+
+priv fn Document.check_value(doc: Document, value: toml.Value, shape: Shape, path: Vec<toml.AddrPart>) fails { Mistake } {
+    let expected = match shape {
+        .Text => if value is .Str(_) { return } else { "a string" },
+        .Flag => if value is .Bool(_) { return } else { "a boolean" },
+        .Number => if value is .Int(_) | .Float(_) { return } else { "f64" },
+        .Count => if value is .Int(v) && v >= 0 { return } else { "usize" },
+        .Level => if value is .Int(v) && v >= 0 && v <= 4294967295 { return } else { "u32" },
+        .Margin => {
+            if value is .Str(_) || sides_of(value) is .Some(_) { return }
+            fail doc.mistake(path, false, "data did not match any variant of untagged enum MarginValue")
+        }
+        .Colors => {
+            if value is .Table(entries) {
+                for entry in entries { doc.check_value(entry.value, .Text, extended(path, entry.key, .None))? }
+                return
+            }
+            "a map"
+        }
+        .Urgencies => {
+            if value is .Table(_) {
+                doc.check_table(value, URGENCY_FIELDS, path)?
+                return
+            }
+            "struct UrgencyFile"
+        }
+        .Section => {
+            if value is .Table(_) {
+                doc.check_table(value, SECTION_FIELDS, path)?
+                return
+            }
+            "struct Entry"
+        }
+        .Sections => {
+            if value is .Array(items) {
+                for i in 0..items.len() {
+                    let item = path.clone()
+                    let last = item.pop() ?? return
+                    item.push(toml.AddrPart { key: last.key.clone(), aot_index: .Some(i) })
+                    doc.check_value(items[i], .Section, item)?
+                }
+                return
+            }
+            "a sequence"
+        }
+    }
+    let kind = if value is .Int(_) && shape is .Count | .Level { "value" } else { "type" }
+    fail doc.mistake(path, false, "invalid $kind: ${described(value)}, expected $expected")
+}
+
+/// The numbers of a margin written as one number or a list of them.
+pub fn sides_of(value: toml.Value) -> Option<Vec<f64>> {
+    match value {
+        .Int(v) => .Some([v.to_f64()]),
+        .Float(v) => .Some([v]),
+        .Array(items) => {
+            let sides: Vec<f64> = []
+            for item in items {
+                match item {
+                    .Int(v) => sides.push(v.to_f64()),
+                    .Float(v) => sides.push(v),
+                    _ => return .None,
+                }
+            }
+            .Some(sides)
+        }
+        _ => .None,
+    }
+}
+
+priv fn described(value: toml.Value) -> str {
+    match value {
+        .Str(v) => "string ${quoted(v)}",
+        .Int(v) => "integer `$v`",
+        .Float(v) => {
+            let text = "$v"
+            if v.is_finite() && !text.contains(".") && !text.contains("e") { text.push(".0") }
+            "floating point `$text`"
+        }
+        .Bool(v) => "boolean `$v`",
+        .Array(_) => "sequence",
+        .Table(_) | .DateTime { .. } => "map",
+    }
+}
+
+priv fn extended(path: Vec<toml.AddrPart>, key: str, index: Option<u64>) -> Vec<toml.AddrPart> {
+    let longer = path.clone()
+    longer.push(toml.AddrPart { key: key.clone(), aot_index: index })
+    longer
+}
+
+/// A mistake shown in its line, at the name of a setting or at its value.
+priv fn Document.mistake(doc: Document, path: Vec<toml.AddrPart>, at_name: bool, msg: str) -> Mistake {
+    let span = doc.locate(path, at_name)
+    Mistake { msg: "${place_of(doc.path)}${framed(doc.text, span, msg)}" }
+}
+
+priv fn Document.locate(doc: Document, path: Vec<toml.AddrPart>, at_name: bool) -> toml.Span {
+    for section in doc.layout.sections {
+        let base = section.addr.len()
+        if base >= path.len() || !same_parts(section.addr, path, base) { continue }
+        for item in section.items {
+            let .Entry(entry) = item else { continue }
+            if !same_names(entry.keys, path, base) { continue }
+            let depth = base + entry.keys.len()
+            if depth > path.len() { return entry.keys[path.len() - base - 1].span }
+            if depth == path.len() && at_name { return entry.keys[entry.keys.len() - 1].span }
+            return locate_value(entry.value, entry.value_span, path, depth, at_name)
+        }
+    }
+    for section in doc.layout.sections {
+        if section.addr.len() < path.len() || !same_parts(path, section.addr, path.len()) { continue }
+        let name = section.header_keys[path.len() - 1].span
+        if at_name || section.addr.len() > path.len() { return name }
+        let brackets: u64 = if section.kind == .ArrayTable { 2 } else { 1 }
+        let close = find_from(doc.text, "]", name.end) ?? name.end
+        return toml.Span { start: section.header_indent_span.end, end: close + brackets }
+    }
+    toml.Span { start: 0, end: 0 }
+}
+
+priv fn locate_value(value: toml.CstValue, span: toml.Span, path: Vec<toml.AddrPart>, depth: u64, at_name: bool) -> toml.Span {
+    if path[depth - 1].aot_index is .Some(index) && value is .Array(list) && index < list.items.len() {
+        let item = list.items[index]
+        if depth == path.len() { return item.value_span }
+        return locate_inline(item.value, item.value_span, path, depth, at_name)
+    }
+    locate_inline(value, span, path, depth, at_name)
+}
+
+priv fn locate_inline(value: toml.CstValue, span: toml.Span, path: Vec<toml.AddrPart>, depth: u64, at_name: bool) -> toml.Span {
+    if depth == path.len() { return span }
+    let .InlineTable(table) = value else { return span }
+    for entry in table.entries {
+        if !same_names(entry.keys, path, depth) { continue }
+        let end = depth + entry.keys.len()
+        if end > path.len() { return entry.keys[path.len() - depth - 1].span }
+        if end == path.len() && at_name { return entry.keys[entry.keys.len() - 1].span }
+        return locate_value(entry.value, entry.value_span, path, end, at_name)
+    }
+    span
+}
+
+priv fn same_parts(a: Vec<toml.AddrPart>, b: Vec<toml.AddrPart>, count: u64) -> bool {
+    for i in 0..count {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Whether `keys` name the parts of `path` from `base` on, as far as both go.
+priv fn same_names(keys: Vec<toml.KeySegment>, path: Vec<toml.AddrPart>, base: u64) -> bool {
+    for i in 0..keys.len() {
+        if base + i >= path.len() { return true }
+        if keys[i].name != path[base + i].key { return false }
+    }
+    true
+}
+
+/// The message under the line it is about, with the place marked.
+priv fn framed(text: str, span: toml.Span, msg: str) -> str {
+    let bytes: [u8] = text
+    let start = std.num.min(span.start, bytes.len())
+    let line_start = start
+    while line_start > 0 && bytes[line_start - 1] != '\n' { line_start -= 1 }
+    let line_end = start
+    while line_end < bytes.len() && bytes[line_end] != '\n' { line_end += 1 }
+    let line: u64 = 1
+    for b in bytes[0..line_start] {
+        if b == '\n' { line += 1 }
+    }
+    let before = scalar_count(text[line_start..start])
+    let marked = std.num.max(scalar_count(text[start..std.num.clamp(span.end, start, line_end)]), 1)
+    let gutter = " ".repeat("$line".len())
+    let marks = "^".repeat(marked)
+    let source = text[line_start..line_end].trim_end()
+    "TOML parse error at line $line, column ${before + 1}\n$gutter |\n$line | $source\n$gutter | ${" ".repeat(before)}$marks\n$msg\n"
+}
+
+priv fn scalar_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _: u32 in text.chars() { count += 1 }
+    count
+}

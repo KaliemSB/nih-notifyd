@@ -1,0 +1,112 @@
+namespace nih.notifyd
+
+priv const HICOLOR: str = "[Icon Theme]\nName=Hicolor\nDirectories=48x48/apps,128x128/apps,scalable/apps\n\n[48x48/apps]\nSize=48\nType=Fixed\n\n[128x128/apps]\nSize=128\nType=Threshold\n\n[scalable/apps]\nSize=64\nMinSize=8\nMaxSize=512\nType=Scalable\n"
+
+priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = path[0..path.rfind("/") ?? 0].clone()
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write(path, [1u8])?
+}
+
+priv fn put_index(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(path)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "an icon made for the size wanted is preferred, then the nearest" {
+    provide { std.sys.MemFs } {
+        put_index("/usr/share/icons/hicolor/index.theme", HICOLOR)?
+        put("/usr/share/icons/hicolor/48x48/apps/a.png")?
+        put("/usr/share/icons/hicolor/128x128/apps/a.png")?
+        put("/usr/share/icons/hicolor/scalable/apps/a.svg")?
+        put("/usr/share/icons/hicolor/48x48/apps/b.png")?
+        put("/usr/share/icons/hicolor/128x128/apps/b.png")?
+        let themes = IconThemes.in_directories(["/usr/share"], "/home/u/.icons", .None)
+        assert themes.find("a") == .Some("/usr/share/icons/hicolor/scalable/apps/a.svg")
+        assert themes.find("b") == .Some("/usr/share/icons/hicolor/128x128/apps/b.png")
+        assert themes.find("c") is .None
+    }
+}
+
+test "the desktop's theme comes first, then the themes it builds on" {
+    provide { std.sys.MemFs } {
+        put_index("/usr/share/icons/hicolor/index.theme", HICOLOR)?
+        put_index("/usr/share/icons/Own/index.theme", "[Icon Theme]\nInherits=Base,hicolor\n[apps]\nSize=96\n")?
+        put_index("/usr/share/icons/Base/index.theme", "[Icon Theme]\n[apps]\nSize=96\n")?
+        put("/usr/share/icons/hicolor/48x48/apps/a.png")?
+        put("/usr/share/icons/hicolor/48x48/apps/b.png")?
+        put("/usr/share/icons/Own/apps/a.svg")?
+        put("/usr/share/icons/Base/apps/b.png")?
+        let themes = IconThemes.in_directories(["/usr/share"], "/home/u/.icons", .Some("Own"))
+        assert themes.find("a") == .Some("/usr/share/icons/Own/apps/a.svg")
+        assert themes.find("b") == .Some("/usr/share/icons/Base/apps/b.png")
+    }
+}
+
+test "loose icons are found last and a path is no icon name" {
+    provide { std.sys.MemFs } {
+        put("/usr/share/pixmaps/tool.png")?
+        let themes = IconThemes.in_directories(["/usr/share"], "/home/u/.icons", .None)
+        assert themes.find("tool") == .Some("/usr/share/pixmaps/tool.png")
+        assert themes.find("../tool") is .None
+        assert themes.find("") is .None
+    }
+}
+
+priv fn stripes(width: u64, height: u64) -> Image {
+    let bgra: Vec<u8> = []
+    for _ in 0..height {
+        for x in 0..width {
+            let inside = x >= (width - height) / 2 && x < (width + height) / 2
+            bgra.push(if inside { 0 } else { 255 })
+            bgra.push(0)
+            bgra.push(if inside { 255 } else { 0 })
+            bgra.push(255)
+        }
+    }
+    Image.Pixels { width, height, bgra }
+}
+
+test "a wide picture shows its middle" {
+    provide { std.sys.Fs.Empty } {
+        let square = stripes(120, 40).square(20) ?? fail Mistake { msg: "no picture" }
+        assert square.w == 20 && square.h == 20
+        for i in 0..400u64 { assert square.pixels[i * 4] == 255 && square.pixels[i * 4 + 2] == 0 }
+    }
+}
+
+test "a picture sent with a notification is kept at the size shown" {
+    provide { std.sys.Fs.Empty } {
+        let kept = stripes(400, 400).reduced(40)
+        let .Pixels { width, height, bgra } = kept else { fail Mistake { msg: "no pixels" } }
+        assert width == 40 && height == 40 && bgra.len() == 6400
+        assert stripes(8, 8).reduced(40).square(40) is .Some(_)
+    }
+}
+
+test "rounded corners are cut and the middle is whole" {
+    provide { std.sys.Fs.Empty } {
+        let drawn = stripes(40, 40).rounded(40, 8.0) ?? fail Mistake { msg: "no picture" }
+        assert drawn.data[3] == 0
+        assert drawn.data[(20 * 40 + 20) * 4 + 3] == 255
+        assert drawn.data[(20 * 40) * 4 + 3] == 255
+    }
+}
+
+test "an unreadable picture gives none" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/broken.png", std.bytes.of_str("not a picture"))?
+        assert Image.File { path: "/broken.png" }.rounded(40, 8.0) is .None
+        assert Image.File { path: "/missing.png" }.rounded(40, 8.0) is .None
+    }
+}
+
+test "every icon draws something" {
+    let icons: [Icon] = [.Close, .Success, .Info, .Warning, .Error, .Loading]
+    for icon in icons {
+        let drawn = icon.image(16, 0.0) ?? fail Mistake { msg: "no icon" }
+        let inked: u64 = 0
+        for level in drawn.data { if level > 128 { inked += 1 } }
+        assert inked > 12
+    }
+}

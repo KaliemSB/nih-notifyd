@@ -1,0 +1,84 @@
+namespace nih.notifyd
+
+/// The font family that has the letters of a script.
+priv struct ScriptFamily {
+    /// Its ISO 15924 code.
+    script: str
+    family: str
+}
+
+priv const SCRIPT_FAMILIES: [ScriptFamily; 45] = [
+    ScriptFamily { script: "Adlm", family: "Noto Sans Adlam" },
+    ScriptFamily { script: "Arab", family: "Noto Sans Arabic" },
+    ScriptFamily { script: "Armn", family: "Noto Sans Armenian" },
+    ScriptFamily { script: "Beng", family: "Noto Sans Bengali" },
+    ScriptFamily { script: "Brai", family: "FreeMono" },
+    ScriptFamily { script: "Buhd", family: "Noto Sans Buhid" },
+    ScriptFamily { script: "Cakm", family: "Noto Sans Chakma" },
+    ScriptFamily { script: "Cher", family: "Noto Sans Cherokee" },
+    ScriptFamily { script: "Dsrt", family: "Noto Sans Deseret" },
+    ScriptFamily { script: "Deva", family: "Noto Sans Devanagari" },
+    ScriptFamily { script: "Ethi", family: "Noto Sans Ethiopic" },
+    ScriptFamily { script: "Geor", family: "Noto Sans Georgian" },
+    ScriptFamily { script: "Goth", family: "Noto Sans Gothic" },
+    ScriptFamily { script: "Gran", family: "Noto Sans Grantha" },
+    ScriptFamily { script: "Gujr", family: "Noto Sans Gujarati" },
+    ScriptFamily { script: "Guru", family: "Noto Sans Gurmukhi" },
+    ScriptFamily { script: "Hang", family: "Noto Sans CJK KR" },
+    ScriptFamily { script: "Hano", family: "Noto Sans Hanunoo" },
+    ScriptFamily { script: "Hebr", family: "Noto Sans Hebrew" },
+    ScriptFamily { script: "Hira", family: "Noto Sans CJK JP" },
+    ScriptFamily { script: "Java", family: "Noto Sans Javanese" },
+    ScriptFamily { script: "Kana", family: "Noto Sans CJK JP" },
+    ScriptFamily { script: "Khmr", family: "Noto Sans Khmer" },
+    ScriptFamily { script: "Knda", family: "Noto Sans Kannada" },
+    ScriptFamily { script: "Laoo", family: "Noto Sans Lao" },
+    ScriptFamily { script: "Mlym", family: "Noto Sans Malayalam" },
+    ScriptFamily { script: "Mong", family: "Noto Sans Mongolian" },
+    ScriptFamily { script: "Mymr", family: "Noto Sans Myanmar" },
+    ScriptFamily { script: "Orya", family: "Noto Sans Oriya" },
+    ScriptFamily { script: "Runr", family: "Noto Sans Runic" },
+    ScriptFamily { script: "Sinh", family: "Noto Sans Sinhala" },
+    ScriptFamily { script: "Syrc", family: "Noto Sans Syriac" },
+    ScriptFamily { script: "Tglg", family: "Noto Sans Tagalog" },
+    ScriptFamily { script: "Tagb", family: "Noto Sans Tagbanwa" },
+    ScriptFamily { script: "Tale", family: "Noto Sans Tai Le" },
+    ScriptFamily { script: "Lana", family: "Noto Sans Tai Tham" },
+    ScriptFamily { script: "Tavt", family: "Noto Sans Tai Viet" },
+    ScriptFamily { script: "Taml", family: "Noto Sans Tamil" },
+    ScriptFamily { script: "Telu", family: "Noto Sans Telugu" },
+    ScriptFamily { script: "Thaa", family: "Noto Sans Thaana" },
+    ScriptFamily { script: "Thai", family: "Noto Sans Thai" },
+    ScriptFamily { script: "Tibt", family: "Noto Serif Tibetan" },
+    ScriptFamily { script: "Tfng", family: "Noto Sans Tifinagh" },
+    ScriptFamily { script: "Vaii", family: "Noto Sans Vai" },
+    ScriptFamily { script: "Yiii", family: "Noto Sans Yi" },
+]
+
+/// Families for characters the toast font lacks, whatever their script.
+priv const COMMON_FAMILIES: [str; 8] = [
+    "Noto Sans", "DejaVu Sans", "FreeSans", "Noto Sans Mono", "DejaVu Sans Mono", "FreeMono", "Noto Sans Symbols",
+    "Noto Sans Symbols2",
+]
+
+/// Han characters are drawn differently from country to country: the family for a language.
+priv fn han_family(language: str) -> str {
+    match lower(language) {
+        "ja" | "ja-jp" => "Noto Sans CJK JP",
+        "ko" | "ko-kr" => "Noto Sans CJK KR",
+        "zh-hk" => "Noto Sans CJK HK",
+        "zh-tw" => "Noto Sans CJK TC",
+        _ => "Noto Sans CJK SC",
+    }
+}
+
+/// The families to look for a character of `script` in, best first.
+pub fn families_for(script: str, language: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if script == "Hani" || script == "Bopo" { out.push(han_family(language)) }
+    for entry in SCRIPT_FAMILIES {
+        if entry.script == script { out.push(entry.family.clone()) }
+    }
+    for family in COMMON_FAMILIES { out.push(family.clone()) }
+    out
+}

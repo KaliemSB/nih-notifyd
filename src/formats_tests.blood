@@ -1,0 +1,108 @@
+namespace nih.notifyd
+
+priv fn gray_at(x: u64, y: u64) -> u8 { ((x * 37 + y * 91 + x * y * 13) & 255).to_u8() }
+
+/// Whether a file holds a square of `gray_at`.
+priv fn is_gray_square(text: str, side: u64) -> bool {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { _ => return false }
+    let picture = read_other_format(bytes) ?? return false
+    if picture.w.to_u64() != side || picture.h.to_u64() != side { return false }
+    for y in 0..side {
+        for x in 0..side {
+            let at = (y * side + x) * 4
+            for n in 0..3u64 {
+                if picture.pixels[at + n] != gray_at(x, y) { return false }
+            }
+            if picture.pixels[at + 3] != 255 { return false }
+        }
+    }
+    true
+}
+
+test "a TIFF file packed with LZW is read" { assert is_gray_square("SUkqAOIAAACAAASwOCQWDQeBlsZQuGQ2HQ+FrYfxOKRWLReJhEmRuOR2PR+NmwsyOSSWTSeRsczSuWS2XS+ViI5zOaTWbTeZn1ATueT2fT+dthG0OiUWjUehjNNUumU2nU+lo5T1OqVWrVepulaVuuV2vV+tkRg2OyWWzWexp9nWu2W23W+1vpt3O6XW7Xe5lV0Xu+X2/X+9rB64PCYXDYfBgsBYvGY3HY/FmYH5PKZXLZfJsEOZvOZ3PZ/OCnRaPSaXTaI7jbVavWa3XappEPZbPabXbbIWlDdbveb3fbqAgA4AAAEDAAEAAAAYAAAAAQEDAAEAAAAYAAAAAgEDAAEAAAAIAAAAAwEDAAEAAAAFAAAABgEDAAEAAAABAAAACgEDAAEAAAABAAAAEQEEAAEAAAAIAAAAEgEDAAEAAAABAAAAFQEDAAEAAAABAAAAFgEDAAEAAAAYAAAAFwEEAAEAAADaAAAAHAEDAAEAAAABAAAAKQEDAAIAAAAAAAEAPQEDAAEAAAACAAAAAAAAAA==", 24) }
+
+test "a big-endian TIFF file packed with zlib and prediction is read" { assert is_gray_square("TU0AKgAAAGx42mNQxQ6ijbCDbfbYgaAPdpATiR0cT8MOlIqxg9oG7OBGL3ZgPAs76FuOHbzcgh24HMQO5p/DDn7dxg5CX2AHG75iB9xM2EEaP3ZwUAYH0MQOys2wg0vO2IFuAHYAAEFy/EEAAA4BAAADAAAAAQAYAAABAQADAAAAAQAYAAABAgADAAAAAQAIAAABAwADAAAAAQAIAAABBgADAAAAAQABAAABCgADAAAAAQABAAABEQAEAAAAAQAAAAgBEgADAAAAAQABAAABFQADAAAAAQABAAABFgADAAAAAQAYAAABFwAEAAAAAQAAAGMBHAADAAAAAQABAAABKQADAAAAAgAAAAEBPQADAAAAAQACAAAAAAAA", 24) }
+
+test "a TIFF file packed in runs is read" { assert is_gray_square("SUkqAFAAAAAHACVKb5S53gMHW42/8SNVh7kHtvU0c7LxMG8HEV2p9UGN2SUHbMUed9ApgtsHxy2T+V/FK5EHIpUIe+5h1EcHff19/X39ff0NAAABAwABAAAACAAAAAEBAwABAAAACAAAAAIBAwABAAAACAAAAAMBAwABAAAABYAAAAYBAwABAAAAAQAAAAoBAwABAAAAAQAAABEBBAABAAAACAAAABIBAwABAAAAAQAAABUBAwABAAAAAQAAABYBAwABAAAACAAAABcBBAABAAAASAAAABwBAwABAAAAAQAAACkBAwACAAAAAAABAAAAAAA=", 8) }
+
+test "a TIFF file of floats is read" { assert is_gray_square("SUkqAJQBAAB42m2SrcvCUBTGNwwTZEXEaHuT7Q0Kgh/FIkZhGCwGm1hELcJgYWFYRAUR/AfsBlcMWoZgEVREBUEWhpgUmfjxsAsX0XvC4bm/e3nOuedejuNisRjnBM/zRDwej8lk4vP5ZFlOpVKhUOjPicPhMB6PW60WzoAPh0PKE4lEu93+5TCntq/Xi1apVquSJP070ev1+v1+LpeDrtfry+WS8kAgsN1uoZ/PJ5PH4/EvZ6Jvtxu2NptNp9NJp9PQ8/kcVVarFeF+v382mxEOt/V6zeTRaJR3gjhTgWuieqlUgrkoipqmQei6Xi6Xwc/nM5aNRsPj8RB+uVyYnMwHtyNVaIlut1ssFgeDAbby+fxisdjtdtlsFvM5nU7BYBAc46UcSybHRT7bpiXcbjfO7/f7QqGQTCZVVTVN83g84u0on06ngiAQHg6HmZzZP7JhGBiLZVnX67VWq2UymWazGYlEbNsmvFKp4I3Qp9frHY1G9/udyYn/Z+ckY3SKomAav9nlcuEDf2V0yORvlvhnzgARAAABAwABAAAACAAAAAEBAwABAAAACAAAAAIBAwADAAAAZgIAAAMBAwABAAAACAAAAAYBAwABAAAAAgAAAAoBAwABAAAAAQAAABEBBAABAAAACAAAABIBAwABAAAAAQAAABUBAwABAAAAAwAAABYBAwABAAAACAAAABcBBAABAAAAiwEAABwBAwABAAAAAQAAACkBAwACAAAAAAABAD0BAwABAAAAAwAAAFMBAwADAAAAbAIAAFQBCwADAAAAcgIAAFUBCwADAAAAfgIAAAAAAAAgACAAIAADAAMAAwAAAAAAAAAAAAAAAAAA/X1HAP19RwD9fUc=", 8) }
+
+test "a fax picture in a TIFF file is read" {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str("SUkqAIwAAAA3G43QQIvaCCoIIECbpBBQwgTfSQQVBIIE79JBUgkggmF6VIKwkkEF/pJBdJJJJBBf9Ukv9pJJJWkkv9pBUgkkl92FtJV2wnDSXbYUIEGElsPBhYYYZs2GDJqYZGaiRgblxDMwjWwQKDNFBBQgRebhBBUEECBN6CCCigggTetIKACACAANAAABAwABAAAAGAAAAAEBAwABAAAAGAAAAAIBAwABAAAAAQAAAAMBAwABAAAABAAAAAYBAwABAAAAAQAAAAoBAwABAAAAAQAAABEBBAABAAAACAAAABIBAwABAAAAAQAAABUBAwABAAAAAQAAABYBAwABAAAAGAAAABcBBAABAAAAgwAAABwBAwABAAAAAQAAACkBAwACAAAAAAABAAAAAAA="), .Standard) catch { _ => [] }
+    let picture = read_other_format(bytes) ?? image.Image { w: 0, h: 0, pixels: [] }
+    for y in 0..24u64 {
+        for x in 0..24u64 { assert (picture.pixels[(y * 24 + x) * 4] == 255) == (gray_at(x, y) >= 128) }
+    }
+}
+
+test "a JPEG picture with transparency in a TIFF file is read" {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str("SUkqADwAAAD/2P/AABQIAAgACAQAEQABEQACEQADEQD/2gAOBAAAAQACAAMAAD8A/pAr4fr+T+iv/9kAEQAAAQMAAQAAAAgAAAABAQMAAQAAAAgAAAACAQMABAAAAA4BAAADAQMAAQAAAAcAAAAGAQMAAQAAAAIAAAAKAQMAAQAAAAEAAAARAQQAAQAAAAgAAAASAQMAAQAAAAEAAAAVAQMAAQAAAAQAAAAWAQMAAQAAAAgAAAAXAQQAAQAAADMAAAAcAQMAAQAAAAEAAAApAQMAAgAAAAAAAQA+AQUAAgAAAGgCAAA/AQUABgAAADgCAABSAQMAAQAAAAIAAABbAQcAIQEAABYBAAAAAAAACAAIAAgACAD/2P/bAEMAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/ZAIXrUQAAAIAAw/WoAAAAAALNzEwAAAAAAc3MTAAAAIAAzcxMAAAAAAKPwvUAAAAAEDcaoAAAAAACK4cKAAAAIAA="), .Standard) catch { _ => [] }
+    let picture = read_other_format(bytes) ?? image.Image { w: 0, h: 0, pixels: [] }
+    let wanted: [u8; 4] = [200, 100, 40, 128]
+    for n in 0..4u64 { assert (picture.pixels[n].to_i32() - wanted[n].to_i32()).abs() <= 2 }
+}
+
+test "an icon file is read" { assert is_gray_square("AAABAAEACAgAAAEAIABIAQAAFgAAACgAAAAIAAAAEAAAAAEAIAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAB9fX3//f39/319ff/9/f3/fX19//39/f99fX3//f39/yIiIv+VlZX/CAgI/3t7e//u7u7/YWFh/9TU1P9HR0f/x8fH/y0tLf+Tk5P/+fn5/19fX//FxcX/Kysr/5GRkf9sbGz/xcXF/x4eHv93d3f/0NDQ/ykpKf+CgoL/29vb/xEREf9dXV3/qamp//X19f9BQUH/jY2N/9nZ2f8lJSX/tra2//X19f80NDT/c3Nz/7Kysv/x8fH/MDAw/29vb/9bW1v/jY2N/7+/v//x8fH/IyMj/1VVVf+Hh4f/ubm5/wAAAP8lJSX/SkpK/29vb/+UlJT/ubm5/97e3v8DAwP/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 8) }
+
+priv fn push_number(mut out: Vec<u8>, value: u64, size: u64) {
+    for i in 0..size { out.push(((value >> (i * 8)) & 255).to_u8()) }
+}
+
+/// An icon file of 2 by 2 pixels, all of the same 16-bit `value`.
+priv fn icon_of(value: u64, masks: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_number(mut out, 0x10000, 4)
+    push_number(mut out, 1, 2)
+    push_number(mut out, 0x0202, 4)
+    push_number(mut out, 0x100001, 4)
+    push_number(mut out, 56 + masks.len() * 4, 4)
+    push_number(mut out, 22, 4)
+    for field in [40u64, 2, 4, 0x100001, if masks.len() > 0 { 3 } else { 0 }, 0, 0, 0, 0, 0] { push_number(mut out, field, 4) }
+    for mask in masks { push_number(mut out, mask, 4) }
+    for _ in 0..4 { push_number(mut out, value, 2) }
+    push_number(mut out, 0, 8)
+    out
+}
+
+test "an icon file of 16 bits is read, with its own masks or the usual ones" {
+    let usual = read_other_format(icon_of(0x7e10, [])) ?? image.Image { w: 0, h: 0, pixels: [0, 0, 0, 0] }
+    assert usual.pixels.view_of()[0..4] == [255u8, 132, 132, 255]
+    let own = read_other_format(icon_of(0x8410, [0xf800, 0x7e0, 0x1f])) ?? image.Image { w: 0, h: 0, pixels: [0, 0, 0, 0] }
+    assert own.pixels.view_of()[0..4] == [132u8, 130, 132, 255]
+    assert read_other_format(icon_of(0x8410, [0xf800, 0, 0x1f])) is .None
+}
+
+/// A TIFF file of `rows` one-pixel strips that all name the same `length` bytes, which unpack to one.
+priv fn shared_strips(rows: u64, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_number(mut out, 0x2a4949, 4)
+    push_number(mut out, 8, 4)
+    push_number(mut out, 8, 2)
+    let lists: u64 = 110
+    for entry in [[256u64, 1, 1], [257, 1, rows], [258, 1, 8], [259, 1, 32773], [262, 1, 1], [273, rows, lists], [278, 1, 1], [279, rows, lists + rows * 4]] {
+        push_number(mut out, entry[0], 2)
+        push_number(mut out, 4, 2)
+        push_number(mut out, entry[1], 4)
+        push_number(mut out, entry[2], 4)
+    }
+    push_number(mut out, 0, 4)
+    for _ in 0..rows { push_number(mut out, lists + rows * 8, 4) }
+    for _ in 0..rows { push_number(mut out, length, 4) }
+    for _ in 0..length - 2 { out.push(128) }
+    push_number(mut out, 0x700, 2)
+    out
+}
+
+test "a TIFF file cannot have the same bytes unpacked without end" {
+    let picture = read_other_format(shared_strips(100, 8000)) ?? image.Image { w: 0, h: 0, pixels: [] }
+    assert picture.h == 100
+    assert picture.pixels[0] == 7
+    assert read_other_format(shared_strips(3000, 8000)) is .None
+}
+
+test "a cut-off or nonsensical file is not a picture" {
+    for text in ["", "SUkqAA==", "SUkqAP////8=", "TU0AKgAAAAgAAQ==", "AAABAAEA", "AAABAAEAEBAAAAEAIAD/////FgAAAA==", "iVBORw=="] {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { _ => [] }
+        assert read_other_format(bytes) is .None
+    }
+}

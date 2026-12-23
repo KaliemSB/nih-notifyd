@@ -1,0 +1,566 @@
+namespace nih.notifyd
+
+priv const PADDING: f64 = 16.0
+priv const CONTENT_GAP: f64 = 12.0
+/// The description, at most four rows of it.
+priv const BODY_TEXT: Setting = Setting { face: .Regular, size: 14.0, line_height: LINE_HEIGHT, width: .None, max_rows: 4 }
+priv const BUTTON_TEXT: Setting = Setting { face: .Medium, size: 12.8, line_height: 18.0, width: .None, max_rows: 1 }
+pub const IMAGE_SIZE: f64 = 40.0
+priv const ICON_SIZE: f64 = 16.0
+/// Between title, description and progress bar.
+priv const TEXT_GAP: f64 = 4.0
+/// The close button, and the height of the action buttons.
+priv const BUTTON_HEIGHT: f64 = 28.0
+priv const BUTTON_PADDING: f64 = 10.0
+/// Between action buttons on rows of their own, and above the first row.
+priv const BUTTON_GAP: f64 = 8.0
+priv const BUTTON_ROWS_MAX: f64 = 2.0
+/// Widest the action buttons may be, gaps included, and still sit beside the text.
+priv const INLINE_BUTTONS_MAX: f64 = 150.0
+priv const PROGRESS_HEIGHT: f64 = 4.0
+priv const PROGRESS_MARGIN: f64 = 4.0
+/// shadcn/ui's `rounded-2xl`, relative to the theme's radius.
+priv const TOAST_RADIUS: f64 = 1.8
+
+/// Tallest a toast gets: a title, a full description, a progress bar and two rows of actions.
+pub const MAX_TOAST_HEIGHT: f64 = 220.0
+
+/// What a toast shows, measured and laid out. Places are in pixels from inside its border.
+pub struct Content {
+    title: Paragraph
+    description: Option<Paragraph>
+    links: Vec<Link>
+    theme: Theme
+    picture: Option<GlyphImage>
+    icon: Option<Icon>
+    progress: Option<u8>
+    buttons: Vec<ActionButton>
+    places: Places
+    /// With all of it visible.
+    pub height: f64
+}
+
+/// A button that invokes an action.
+priv struct ActionButton {
+    key: str
+    label: Paragraph
+    place: Box
+}
+
+@derive(Copy)
+priv struct Places {
+    lead: Box
+    title: Box
+    description: Box
+    progress: Box
+    /// Buttons past it are cut off.
+    buttons: Box
+    close: Box
+}
+
+/// A part of a toast that reacts to the pointer.
+@derive(Copy, Eq, std.Show)
+pub enum Part {
+    Close
+    Action { index: u64 }
+    Link { index: u64 }
+}
+
+/// The theme as one toast is drawn with it: the configured one under the colors a rule set.
+pub fn Theme.recolored(theme: Theme, colors: Colors) -> Theme {
+    let out = theme
+    if colors.background is .Some(color) { out.popover = color }
+    if colors.foreground is .Some(color) {
+        out.popover_foreground = color
+        out.foreground = color
+        out.muted_foreground = Rgba { r: color.r, g: color.g, b: color.b, a: (color.a.to_f64() * 0.65).round().to_u8() }
+    }
+    if colors.frame is .Some(color) { out.border = color }
+    if colors.highlight is .Some(color) { out.primary = color }
+    out
+}
+
+/// Lay out the content of a notification's toast for a screen `scale` times as dense as usual.
+pub fn Content.new(n: Notification, theme: Theme, scale: f64, mut fonts: Fonts) -> Content
+    needs { FontLibraries, std.sys.Fs, std.Unsafe }
+{
+    let own = theme.recolored(n.colors)
+    let widths: Vec<f64> = []
+    let buttons: Vec<ActionButton> = []
+    for action in n.actions {
+        let label = fonts.paragraph(action.label, [], BUTTON_TEXT)
+        widths.push(label.width.ceil() + 2.0 * (BUTTON_PADDING + 1.0))
+        buttons.push(ActionButton { key: action.key.clone(), label, place: NO_BOX })
+    }
+    let lead = if n.image is .Some(_) { IMAGE_SIZE } else if n.kind is .Some(_) { ICON_SIZE } else { 0.0 }
+    let width = text_width(lead, widths)
+    let title = fonts.paragraph(n.summary, [], Setting { face: .Medium, width: .Some(width), max_rows: 1, ..BODY_TEXT })
+    let description: Option<Paragraph> = .None
+    let rows: u64 = 0
+    if n.body.text.len() > 0 {
+        let body = fonts.paragraph(n.body.text, n.body.styles, Setting { width: .Some(width), ..BODY_TEXT })
+        rows = body.rows.len()
+        description = .Some(body)
+    }
+    let shape = Sizes { lead, rows, progress: n.progress is .Some(_), width }
+    let height = shape.height(widths)
+    let picture: Option<GlyphImage> = .None
+    if n.image is .Some(image) { picture = image.rounded(length(IMAGE_SIZE, scale).to_u64(), own.radius * 0.8 * scale) }
+    let icon: Option<Icon> = .None
+    if n.image is .None && n.kind is .Some(kind) { icon = .Some(kind.icon()) }
+    let places = shape.arrange(height, widths, scale, mut buttons)
+    Content { title, description, links: n.body.links.clone(), theme: own, picture, icon, progress: n.progress, buttons, places, height }
+}
+
+/// A length of the layout in whole pixels: each is rounded on its own, never their sum.
+priv fn length(v: f64, scale: f64) -> i64 { round_pixel(v * scale) }
+
+/// Whether the action buttons fit beside the text, rather than on rows of their own under it.
+priv fn is_inline(widths: Vec<f64>) -> bool {
+    let total: f64 = 0.0
+    for width in widths { total += width + CONTENT_GAP }
+    total - CONTENT_GAP <= INLINE_BUTTONS_MAX
+}
+
+/// Width of the text: what the picture or icon, inline buttons and the close button leave.
+priv fn text_width(lead: f64, widths: Vec<f64>) -> f64 {
+    let left = WIDTH - 2.0 * PADDING - BUTTON_HEIGHT - CONTENT_GAP
+    if lead > 0.0 { left -= lead + CONTENT_GAP }
+    if is_inline(widths) {
+        for width in widths { left -= width + CONTENT_GAP }
+    }
+    left
+}
+
+/// The sizes a toast's layout follows from.
+@derive(Copy)
+pub struct Sizes {
+    lead: f64
+    /// Rows of the description.
+    rows: u64
+    progress: bool
+    /// Of the text.
+    width: f64
+}
+
+/// Width of the rows of buttons, which also run under the close button.
+priv fn Sizes.row_width(shape: Sizes) -> f64 { shape.width + BUTTON_HEIGHT + CONTENT_GAP }
+
+priv fn Sizes.button_rows(shape: Sizes, widths: Vec<f64>) -> f64 {
+    let rows: f64 = 1.0
+    let used: f64 = 0.0
+    for width in widths {
+        let button = std.f64.min(width, shape.row_width())
+        if used > 0.0 && used + BUTTON_GAP + button > shape.row_width() {
+            rows += 1.0
+            used = button
+        } else {
+            used += if used > 0.0 { BUTTON_GAP + button } else { button }
+        }
+    }
+    std.f64.min(rows, BUTTON_ROWS_MAX)
+}
+
+pub fn Sizes.height(shape: Sizes, widths: Vec<f64>) -> f64 {
+    let text = LINE_HEIGHT
+    if shape.rows > 0 { text += TEXT_GAP + shape.rows.to_f64() * LINE_HEIGHT }
+    if shape.progress { text += TEXT_GAP + PROGRESS_MARGIN + PROGRESS_HEIGHT }
+    if !is_inline(widths) {
+        let rows = shape.button_rows(widths)
+        text += BUTTON_GAP + rows * BUTTON_HEIGHT + (rows - 1.0) * BUTTON_GAP
+    }
+    let lead = if shape.lead == IMAGE_SIZE { IMAGE_SIZE } else { 0.0 }
+    2.0 * PADDING + std.f64.max(std.f64.max(text, BUTTON_HEIGHT), lead)
+}
+
+priv fn sized_box(left: i64, top: i64, width: i64, height: i64) -> Box {
+    Box { left, top, right: left + width, bottom: top + height }
+}
+
+/// Place every part of a toast, its buttons included.
+pub fn Sizes.arrange(shape: Sizes, height: f64, widths: Vec<f64>, scale: f64, mut buttons: Vec<ActionButton>) -> Places {
+    let padding = length(PADDING - 1.0, scale)
+    let gap = length(CONTENT_GAP, scale)
+    let small = length(TEXT_GAP, scale)
+    let row = (LINE_HEIGHT * scale).ceil().to_i64()
+    let room = length(height - 2.0, scale) - 2 * padding
+    let beside = is_inline(widths)
+    let text_height = row
+    if shape.rows > 0 { text_height += small + (shape.rows.to_f64() * LINE_HEIGHT * scale).ceil().to_i64() }
+    let bar = length(PROGRESS_HEIGHT, scale)
+    let margin = length(PROGRESS_MARGIN, scale)
+    if shape.progress { text_height += small + margin + bar }
+    let button_height = length(BUTTON_HEIGHT, scale)
+    let lead_side = length(shape.lead, scale)
+
+    let lead = sized_box(padding, middle(beside, padding, room, lead_side), lead_side, lead_side)
+    let left = padding + if lead_side > 0 { lead_side + gap } else { 0 }
+    let edge = length(WIDTH - 2.0, scale) - padding
+    let close_top = if beside {
+        middle(true, padding, room, button_height)
+    } else {
+        padding + length((LINE_HEIGHT - BUTTON_HEIGHT) / 2.0, scale)
+    }
+    let close = sized_box(edge - button_height, close_top, button_height, button_height)
+    let right = close.left - gap
+    if beside {
+        let i = buttons.len()
+        while i > 0 {
+            i -= 1
+            let width = length(std.f64.min(widths[i], shape.width), scale)
+            buttons[i].place = sized_box(right - width, middle(true, padding, room, button_height), width, button_height)
+            right -= width + gap
+        }
+    }
+    let top = middle(beside, padding, room, text_height)
+    let title = sized_box(left, top, right - left, row)
+    let below = title.bottom
+    let description = NO_BOX
+    if shape.rows > 0 {
+        description = sized_box(left, below + small, right - left, (shape.rows.to_f64() * LINE_HEIGHT * scale).ceil().to_i64())
+        below = description.bottom
+    }
+    let progress = NO_BOX
+    if shape.progress {
+        progress = sized_box(left, below + small + margin, right - left, bar)
+        below = progress.bottom
+    }
+    let area = Box { left: 0, top: 0, right: edge + padding, bottom: length(height - 2.0, scale) }
+    if !beside {
+        let rows = shape.button_rows(widths)
+        area = sized_box(
+            left, below + small + length(BUTTON_GAP - TEXT_GAP, scale), length(shape.row_width(), scale),
+            length(rows * BUTTON_HEIGHT + (rows - 1.0) * BUTTON_GAP, scale),
+        )
+        wrap_buttons(widths, shape.width, area, scale, mut buttons)
+    }
+    Places { lead, title, description, progress, buttons: area, close }
+}
+
+/// The top of an item `size` high: centered in the row it shares, or at the row's top.
+priv fn middle(centered: bool, top: i64, room: i64, size: i64) -> i64 {
+    if centered { round_pixel(top.to_f64() + (room - size).to_f64() / 2.0) } else { top }
+}
+
+/// Place buttons on rows of their own.
+priv fn wrap_buttons(widths: Vec<f64>, most: f64, area: Box, scale: f64, mut buttons: Vec<ActionButton>) {
+    let gap = length(BUTTON_GAP, scale)
+    let height = length(BUTTON_HEIGHT, scale)
+    let left = area.left
+    let top = area.top
+    for i in 0..buttons.len() {
+        let width = length(std.f64.min(widths[i], most), scale)
+        if left > area.left && left + width > area.right {
+            left = area.left
+            top += height + gap
+        }
+        buttons[i].place = sized_box(left, top, width, height)
+        left += width + gap
+    }
+}
+
+priv fn Box.holds(area: Box, x: i64, y: i64) -> bool {
+    x >= area.left && x < area.right && y >= area.top && y < area.bottom
+}
+
+/// What the pointer is on, `x` and `y` pixels from inside the toast's border.
+pub fn Content.part_at(content: Content, x: i64, y: i64, scale: f64) -> Option<Part> {
+    if content.places.close.holds(x, y) { return .Some(.Close) }
+    if content.places.buttons.holds(x, y) {
+        for i in 0..content.buttons.len() {
+            if content.buttons[i].place.holds(x, y) { return .Some(.Action { index: i }) }
+        }
+    }
+    let place = content.places.description
+    if content.links.len() == 0 || !place.holds(x, y) { return .None }
+    let .Some(text) = content.description else { return .None }
+    let at = text.index_at((x - place.left).to_f64() / scale, (y - place.top).to_f64() / scale) ?? return .None
+    for i in 0..content.links.len() {
+        if content.links[i].range.contains(at) { return .Some(.Link { index: i }) }
+    }
+    .None
+}
+
+/// The address a link opens.
+pub fn Content.address(content: Content, index: u64) -> str { content.links[index].url.clone() }
+
+/// The key of the action a button invokes.
+pub fn Content.key(content: Content, index: u64) -> str { content.buttons[index].key.clone() }
+
+/// Identifies one drawn form of a glyph.
+@derive(Copy, Eq, std.Hash)
+priv struct GlyphKey {
+    face: u64
+    id: u32
+    /// Quarters of a pixel it is moved right by.
+    quarter: i64
+    /// In 64ths of a pixel.
+    size: u64
+}
+
+/// Draws toasts onto a canvas. The glyphs drawn so far are kept for the next frame.
+pub struct Painter {
+    pub canvas: Canvas
+    pub scale: f64
+    glyphs: Map<GlyphKey, GlyphImage>
+    icons: Map<Icon, GlyphImage>
+    /// A glyph was drawn that was not kept from before.
+    pub drew: bool
+    /// How far the loading icon has turned, in degrees.
+    pub turn: f64
+}
+
+pub fn Painter.new(width: i64, height: i64, scale: f64) -> Painter {
+    Painter { canvas: Canvas.new(width, height), scale, glyphs: Map.new(), icons: Map.new(), drew: false, turn: 0.0 }
+}
+
+/// A painter with nothing to draw on.
+pub fn Painter.closed() -> Painter { Painter.new(0, 0, 1.0) }
+
+pub fn Painter.is_open(painter: Painter) -> bool { painter.canvas.width > 0 }
+
+/// Drawn glyphs kept from one animation to the next.
+priv const GLYPHS_KEPT: u64 = 1024
+
+/// Forget the drawn glyphs once there are too many.
+pub fn Painter.rest(mut painter: Painter) {
+    if painter.glyphs.len() > GLYPHS_KEPT { painter.glyphs = Map.new() }
+}
+
+/// The pixels a rectangle of the layout covers.
+priv fn Painter.pixels(painter: Painter, x: f64, y: f64, w: f64, h: f64) -> Box {
+    let s = painter.scale
+    pixel_box(x * s, y * s, w * s, h * s)
+}
+
+/// Every pixel a rectangle of the layout touches.
+priv fn Painter.touched(painter: Painter, x: f64, y: f64, w: f64, h: f64) -> Box {
+    let s = painter.scale
+    Box {
+        left: (x * s).floor().to_i64(),
+        top: (y * s).floor().to_i64(),
+        right: ((x + w) * s).ceil().to_i64(),
+        bottom: ((y + h) * s).ceil().to_i64(),
+    }
+}
+
+/// The pixels a toast at `geo` may change, its shadow included.
+pub fn Painter.extent(painter: Painter, geo: Geo) -> Box {
+    let box = painter.touched(geo.x, geo.y, geo.w, geo.h)
+    let below = painter.touched(geo.x, geo.y + 10.0, geo.w, geo.h)
+    box.join(below).grow((painter.scale * 45.0).ceil().to_i64())
+}
+
+/// Width of a toast's border, in pixels.
+priv fn Painter.border(painter: Painter) -> i64 { std.num.max(round_pixel(painter.scale), 1) }
+
+pub fn Content.is_loading(content: Content) -> bool { content.icon == .Some(Icon.Loading) }
+
+/// The pixels of the icon of a toast at `geo`.
+pub fn Painter.icon_place(painter: Painter, content: Content, geo: Geo) -> Box {
+    let area = painter.pixels(geo.x, geo.y, geo.w, geo.h)
+    content.places.lead.moved(area.left + painter.border(), area.top + painter.border())
+}
+
+/// Draw a toast with its top left corner at `geo.x`, `geo.y` of the window, and the pointer on `hovered`.
+pub fn Painter.toast(mut painter: Painter, content: Content, geo: Geo, hovered: Option<Part>, mut fonts: Fonts)
+    needs { FontLibraries, std.Unsafe }
+{
+    if geo.opacity <= 0.0 { return }
+    let s = painter.scale
+    let theme = content.theme
+    let area = painter.pixels(geo.x, geo.y, geo.w, geo.h)
+    let radius = std.f64.min(theme.radius * TOAST_RADIUS * geo.w / WIDTH, std.f64.min(geo.w, geo.h) / 2.0) * s
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let hidden = if theme.popover.a == 255 && geo.opacity >= 1.0 { area.grow(0 - radius.ceil().to_i64()) } else { NO_BOX }
+    let far = painter.touched(geo.x + 3.0, geo.y + 13.0, geo.w - 6.0, geo.h - 6.0)
+    painter.canvas.shadow(far, radius, 15.0 * s, ink(black, 0.1 * geo.opacity), hidden)
+    let near = painter.touched(geo.x + 4.0, geo.y + 8.0, geo.w - 8.0, geo.h - 8.0)
+    painter.canvas.shadow(near, radius, 6.0 * s, ink(black, 0.1 * geo.opacity), hidden)
+    painter.canvas.fill(area, radius, ink(theme.popover, geo.opacity))
+
+    let border = painter.border()
+    let shown = geo.opacity * geo.content_opacity
+    if shown > 0.0 {
+        let clip = painter.canvas.clip
+        painter.canvas.clip = clip.intersect(area.grow(0 - border))
+        painter.content(content, area.left + border, area.top + border, shown, hovered, mut fonts)
+        painter.canvas.clip = clip
+    }
+    painter.canvas.outline(area, radius, border, ink(theme.border, geo.opacity))
+}
+
+/// Draw what is inside a toast's border, whose top left pixel is `x`, `y`.
+priv fn Painter.content(
+    mut painter: Painter, content: Content, x: i64, y: i64, opacity: f64, hovered: Option<Part>, mut fonts: Fonts,
+)
+    needs { FontLibraries, std.Unsafe }
+{
+    let theme = content.theme
+    let places = content.places
+    let lead = places.lead.moved(x, y)
+    if content.picture is .Some(picture) {
+        painter.canvas.glyph(picture, lead.left, lead.top, ink(theme.popover, opacity), PLAIN)
+    } else if content.icon is .Some(icon) {
+        painter.icon(icon, lead, if icon == .Error { theme.destructive } else { theme.popover_foreground }, opacity)
+    }
+    let title = places.title.moved(x, y)
+    painter.text(content.title, title.left, title.top, Colored.plain(theme.popover_foreground), opacity, mut fonts)
+    if content.description is .Some(description) {
+        let place = places.description.moved(x, y)
+        let colored = Colored { text: theme.muted_foreground, link: theme.popover_foreground, links: content.links.clone() }
+        painter.text(description, place.left, place.top, colored, opacity, mut fonts)
+    }
+    if content.progress is .Some(percent) {
+        let track = places.progress.moved(x, y)
+        let round = track.height().to_f64() / 2.0
+        painter.canvas.fill(track, round, ink(theme.muted, opacity))
+        let filled = track.width().to_f64() * std.num.min(percent, 100).to_f64() / 100.0
+        painter.canvas.fill(Box { right: round_pixel(track.left.to_f64() + filled), ..track }, round, ink(theme.primary, opacity))
+    }
+    let clip = painter.canvas.clip
+    painter.canvas.clip = clip.intersect(places.buttons.moved(x, y))
+    for i in 0..content.buttons.len() {
+        let lit = hovered == .Some(Part.Action { index: i })
+        painter.button(content.buttons[i], x, y, theme, lit, opacity, mut fonts)
+    }
+    painter.canvas.clip = clip
+    painter.close_button(places.close.moved(x, y), theme, hovered == .Some(Part.Close), opacity)
+}
+
+/// Draw an action's button, shadcn/ui's outline variant.
+priv fn Painter.button(
+    mut painter: Painter, button: ActionButton, x: i64, y: i64, theme: Theme, lit: bool, opacity: f64, mut fonts: Fonts,
+)
+    needs { FontLibraries, std.Unsafe }
+{
+    let s = painter.scale
+    let place = button.place.moved(x, y)
+    let round = std.f64.min(theme.radius * 0.8, 12.0) * s
+    let border = painter.border()
+    if theme.dark {
+        painter.canvas.fill(place, round, ink(theme.input, opacity * if lit { 0.5 } else { 0.3 }))
+    } else if lit {
+        painter.canvas.fill(place, round, ink(theme.muted, opacity))
+    }
+    let clip = painter.canvas.clip
+    painter.canvas.clip = clip.intersect(place.grow(0 - border))
+    let inside = place.grow(0 - border)
+    let padding = length(BUTTON_PADDING, s)
+    let spare = inside.width() - 2 * padding - (button.label.width.ceil() * s).ceil().to_i64()
+    let left = round_pixel((inside.left + padding).to_f64() + spare.to_f64() / 2.0)
+    let top = middle(true, inside.top, inside.height(), (button.label.line_height * s).ceil().to_i64())
+    painter.text(button.label, left, top, Colored.plain(theme.foreground), opacity, mut fonts)
+    painter.canvas.clip = clip
+    painter.canvas.outline(place, round, border, ink(theme.input, opacity))
+}
+
+/// Draw the close button, shadcn/ui's ghost variant.
+priv fn Painter.close_button(mut painter: Painter, place: Box, theme: Theme, lit: bool, opacity: f64) {
+    let s = painter.scale
+    if lit {
+        let round = std.f64.min(theme.radius * 0.8, 12.0) * s
+        painter.canvas.fill(place, round, ink(theme.muted, opacity * if theme.dark { 0.5 } else { 1.0 }))
+    }
+    let side = length(ICON_SIZE, s)
+    let left = middle(true, place.left, place.width(), side)
+    let top = middle(true, place.top, place.height(), side)
+    painter.icon(.Close, sized_box(left, top, side, side), theme.muted_foreground, opacity)
+}
+
+priv fn Painter.icon(mut painter: Painter, icon: Icon, place: Box, color: Rgba, opacity: f64) {
+    if icon == .Loading {
+        let turned = icon.image(place.width().to_u64(), painter.turn) ?? return
+        painter.canvas.glyph(turned, place.left, place.top, ink(color, opacity), PLAIN)
+        return
+    }
+    if !painter.icons.contains(icon) {
+        painter.icons.insert(icon, icon.image(place.width().to_u64(), 0.0) ?? return)
+    }
+    if painter.icons.get_view(icon) is .Some(image) {
+        painter.canvas.glyph(image, place.left, place.top, ink(color, opacity), PLAIN)
+    }
+}
+
+/// The colors of a text: links stand out, and are underlined.
+priv struct Colored {
+    text: Rgba
+    link: Rgba
+    links: Vec<Link>
+}
+
+priv fn Colored.plain(color: Rgba) -> Colored { Colored { text: color, link: color, links: [] } }
+
+priv fn Colored.is_link(colored: Colored, at: u64) -> bool {
+    for link in colored.links {
+        if link.range.contains(at) { return true }
+    }
+    false
+}
+
+/// Underline the parts of a row that are links or styled so.
+priv fn Painter.underlines(mut painter: Painter, text: Paragraph, row: Row, x: i64, top: i64, colored: Colored, opacity: f64) {
+    let s = painter.scale
+    let y = round_pixel(top.to_f64() + row.underline * s)
+    let thick = std.num.max(round_pixel(s), 1)
+    let from: Option<f64> = .None
+    let linked = false
+    for i in 0..row.glyphs.len() + 1 {
+        let here = i < row.glyphs.len()
+        let is_link = here && colored.is_link(row.glyphs[i].index)
+        let lined = is_link || (here && style_at(text.styles, row.glyphs[i].index).underline)
+        let at = if here { row.glyphs[i].x - row.start } else { row.width }
+        if from is .Some(start) && (!lined || is_link != linked) {
+            let left = round_pixel(x.to_f64() + start * s)
+            let width = std.num.max(round_pixel((at - start) * s), 1)
+            painter.canvas.fill(sized_box(left, y, width, thick), 0.0, ink(if linked { colored.link } else { colored.text }, opacity))
+            from = .None
+        }
+        if lined && from is .None {
+            from = .Some(at)
+            linked = is_link
+        }
+    }
+}
+
+/// Draw a text with the top left pixel of its first row at `x`, `y`.
+priv fn Painter.text(
+    mut painter: Painter, text: Paragraph, x: i64, y: i64, colored: Colored, opacity: f64, mut fonts: Fonts,
+)
+    needs { FontLibraries, std.Unsafe }
+{
+    let table = coverage_table(colored.text)
+    let paint = ink(colored.text, opacity)
+    let link_table = if colored.links.len() > 0 { coverage_table(colored.link) } else { [] }
+    let link_paint = ink(colored.link, opacity)
+    let size = text.size * painter.scale
+    let top = y
+    for row in text.rows {
+        painter.underlines(text, row, x, top, colored, opacity)
+        for glyph in row.glyphs {
+            let across = x.to_f64() + (glyph.x - row.start) * painter.scale
+            let line = round_pixel(top.to_f64() + (row.baseline - glyph.y) * painter.scale)
+            let quarters = round_pixel(across * 4.0)
+            let quarter = (quarters % 4 + 4) % 4
+            let whole = (quarters - quarter) / 4
+            if fonts.is_color(glyph.face) {
+                whole = round_pixel(across)
+                quarter = 0
+            }
+            let key = GlyphKey { face: glyph.face, id: glyph.id, quarter, size: (size * 64.0).to_u64() }
+            if !painter.glyphs.contains(key) {
+                let image = fonts.glyph_image(glyph, size, quarter)
+                painter.glyphs.insert(key, image ?? GlyphImage { left: 0, top: 0, width: 0, height: 0, color: false, data: [] })
+                painter.drew = true
+            }
+            if painter.glyphs.get_view(key) is .Some(image) {
+                if colored.is_link(glyph.index) {
+                    painter.canvas.glyph(image, whole + image.left, line - image.top, link_paint, link_table)
+                } else {
+                    painter.canvas.glyph(image, whole + image.left, line - image.top, paint, table)
+                }
+            }
+        }
+        top += round_pixel(text.line_height * painter.scale)
+    }
+}

@@ -1,0 +1,175 @@
+namespace nih.notifyd
+
+pub fn hint(name: str, move value: HintValue) -> Hint { Hint { name: name.clone(), value } }
+
+priv fn request(actions: Vec<str>, hints: Vec<Hint>, expire_timeout: i32) -> Request {
+    Request {
+        app_name: "app",
+        app_icon: "",
+        summary: "Title",
+        body: "<b>Body</b>",
+        actions: actions.clone(),
+        hints: hints.clone(),
+        expire_timeout,
+    }
+}
+
+/// A notification from "app" titled "Title" with body "<b>Body</b>".
+pub fn incoming(actions: Vec<str>, hints: Vec<Hint>, expire_timeout: i32) -> Incoming {
+    Incoming.from_request(7, request(actions, hints, expire_timeout), 0)
+}
+
+priv fn shown(actions: Vec<str>, hints: Vec<Hint>, expire_timeout: i32) -> Notification {
+    provide { std.sys.Fs.Empty } { incoming(actions, hints, expire_timeout).present(Config.default()) }
+}
+
+test "bidi controls are stripped" {
+    let sent = Request {
+        summary: "\u{2068}Build Bot\u{2069} (\u{2068}#general\u{2069})",
+        body: "a\u{200E}b",
+        ..request([], [], -1)
+    }
+    let n = Incoming.from_request(7, sent, 0)
+    assert n.summary == "Build Bot (#general)"
+    assert n.body == "ab"
+}
+
+test "the default action is not a button" {
+    let n = shown(["default", "Open", "reply", "Reply"], [], -1)
+    assert n.default_action
+    assert n.actions == [Action { key: "reply", label: "Reply" }]
+    assert n.body.text == "Body"
+    assert n.summary == "Title"
+}
+
+test "the timeout follows the request, then the urgency" {
+    let critical: Vec<Hint> = [hint("urgency", .Byte(2))]
+    assert shown([], [], -1).timeout == DEFAULT_TIMEOUT
+    assert shown([], [], 0).timeout == .Never
+    assert shown([], [], 1500).timeout == .After(1500000000)
+    assert shown([], critical, -1).timeout == .Never
+    assert shown([], critical, 1500).timeout == .After(1500000000)
+}
+
+priv fn kind_of(hints: Vec<Hint>) -> Option<Kind> { shown([], hints, -1).kind }
+
+priv fn category(name: str) -> Hint { hint("category", .Text(name.clone())) }
+
+test "the kind is inferred from the category, then the urgency" {
+    assert kind_of([]) == .None
+    assert kind_of([hint("urgency", .Byte(1))]) == .None
+    assert kind_of([hint("urgency", .Byte(0))]) == .Some(.Info)
+    assert kind_of([hint("urgency", .Byte(2))]) == .Some(.Error)
+    assert kind_of([category("transfer")]) == .Some(.Loading)
+    assert kind_of([category("transfer.complete")]) == .Some(.Success)
+    assert kind_of([category("network.disconnected")]) == .Some(.Warning)
+    assert kind_of([category("device.error")]) == .Some(.Error)
+    assert kind_of([category("im.received")]) == .None
+    assert kind_of([hint("urgency", .Byte(2)), category("transfer.complete")]) == .Some(.Success)
+    assert kind_of([category("device.error"), hint("x-nih-notifyd-type", .Text("warning"))]) == .Some(.Warning)
+    assert kind_of([category("device.error"), hint("x-nih-notifyd-type", .Text("sparkly"))]) == .Some(.Error)
+}
+
+test "a stack tag is read from any known hint and scoped to the app" {
+    for name in ["x-dunst-stack-tag", "x-canonical-private-synchronous", "private-synchronous", "synchronous"] {
+        let n = shown([], [hint(name, .Text("volume"))], -1)
+        assert n.stack_tag == .Some(StackTag { app_name: "app", tag: "volume" })
+    }
+    assert shown([], [], -1).stack_tag == .None
+    assert shown([], [hint("x-dunst-stack-tag", .Text(""))], -1).stack_tag == .None
+}
+
+priv fn progress_of(move value: HintValue) -> Option<u8> { incoming([], [hint("value", value)], -1).progress }
+
+test "progress accepts signed and unsigned values and is clamped" {
+    assert progress_of(.Signed(42)) == .Some(42)
+    assert progress_of(.Unsigned(42)) == .Some(42)
+    assert progress_of(.Signed(-5)) == .Some(0)
+    assert progress_of(.Signed(250)) == .Some(100)
+    assert progress_of(.Unsigned(4294967295)) == .Some(100)
+    assert incoming([], [], -1).progress == .None
+}
+
+test "hints describing the notification are kept for rules" {
+    let n = incoming([], [
+        hint("urgency", .Byte(0)),
+        category("im.received"),
+        hint("desktop-entry", .Text("org.example.Chat")),
+        hint("transient", .Flag(true)),
+    ], -1)
+    assert n.urgency == .Low
+    assert n.category == .Some("im.received")
+    assert n.desktop_entry == .Some("org.example.Chat")
+    assert n.transient
+    assert incoming([], [hint("transient", .Unsigned(1))], -1).transient
+    assert !incoming([], [], -1).transient
+}
+
+priv fn raw(width: i32, height: i32, rowstride: i32, bits_per_sample: i32, channels: i32, data: Vec<u8>) -> RawImage {
+    RawImage { width, height, rowstride, bits_per_sample, channels, data: data.clone() }
+}
+
+test "the image-data hint is decoded" {
+    let n = shown([], [hint("image-data", .Picture(raw(2, 1, 7, 8, 3, [1, 2, 3, 4, 5, 6, 0])))], -1)
+    assert n.image == .Some(Image.Pixels { width: 2, height: 1, bgra: [3, 2, 1, 255, 6, 5, 4, 255] })
+}
+
+test "a body image is used when the notification has no other" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/avatar.png", [1u8])?
+        let body = "<img src=\"file:///avatar.png\" alt=\"avatar\"/> <b>hello</b>"
+        let n = Incoming.from_request(1, Request { body: body.clone(), ..request([], [], -1) }, 0).present(Config.default())
+        assert n.image == .Some(Image.File { path: "/avatar.png" })
+        assert n.body.text == "hello"
+        assert n.body.styles.len() == 1
+        assert n.body.styles[0].range == Range { start: 0, end: 5 }
+
+        let pixels: Vec<Hint> = [hint("image-data", .Picture(raw(1, 1, 3, 8, 3, [1, 2, 3])))]
+        let sent = Incoming.from_request(1, Request { body: body.clone(), ..request([], pixels, -1) }, 0).present(Config.default())
+        assert sent.image is .Some(.Pixels { .. })
+        assert sent.body.text == "avatar hello"
+    }
+}
+
+test "a body image that cannot be loaded shows its alternative text" {
+    let body = "<img src=\"https://x.test/a.png\" alt=\"remote\"/> and <img src=\"/no/such/file.png\" alt=\"missing\"/>"
+    provide { std.sys.Fs.Empty } {
+        let n = Incoming.from_request(1, Request { body, ..request([], [], -1) }, 0).present(Config.default())
+        assert n.image == .None
+        assert n.body.text == "remote and missing"
+    }
+}
+
+priv fn picture(move image: RawImage) -> Option<Image> { incoming([], [hint("image-data", .Picture(image))], -1).pixels }
+
+test "padded rows are packed and channels swapped" {
+    let image = picture(raw(1, 2, 6, 8, 4, [10, 20, 30, 40, 0, 0, 50, 60, 70, 80]))
+    assert image == .Some(Image.Pixels { width: 1, height: 2, bgra: [30, 20, 10, 40, 70, 60, 50, 80] })
+}
+
+test "malformed image data is rejected" {
+    assert picture(raw(2, 2, 6, 8, 3, [0, 0, 0, 0, 0])) == .None
+    assert picture(raw(2, 1, 4, 8, 3, [0, 0, 0, 0, 0, 0])) == .None
+    assert picture(raw(0, 1, 0, 8, 3, [])) == .None
+    assert picture(raw(1, 1, 3, 16, 3, [0, 0, 0, 0, 0, 0])) == .None
+    assert picture(raw(4097, 1, 2147483647, 8, 4, [])) == .None
+}
+
+test "file URIs are decoded" {
+    assert percent_decode("/tmp/a%20b%C3%A9.png") == "/tmp/a bé.png"
+    assert percent_decode("/tmp/100%.png") == "/tmp/100%.png"
+}
+
+test "texts too long to be seen are cut between characters" {
+    provide { std.sys.Fs.Empty } {
+        let long = "x"
+        for _ in 0..10000 { long.push("é") }
+        let request = Request { app_name: "", app_icon: "", summary: long.clone(), body: "<b>$long</b> <a href=\"https://a.b\">end</a>", actions: [], hints: [], expire_timeout: -1 }
+        let n = Incoming.from_request(1, request, 0).present(Config.default())
+        n.shorten()
+        assert n.summary.len() == 16383
+        assert n.body.text.len() == 16383
+        assert n.body.styles.len() == 1
+        assert n.body.links.len() == 0
+    }
+}

@@ -1,0 +1,124 @@
+namespace nih.notifyd
+
+test "every corner name parses to a distinct corner" {
+    assert Corner.parse("top-left") == .Some(.TopLeft)
+    assert Corner.parse("top-right") == .Some(.TopRight)
+    assert Corner.parse("bottom-right") == .Some(.BottomRight)
+    assert Corner.parse(" Bottom-Left ") == .Some(.BottomLeft)
+    assert Corner.parse("middle") == .None
+}
+
+test "margins are read like CSS" {
+    assert Insets.from_css("16") == .Some(Insets.uniform(16.0))
+    assert Insets.from_css("16 24") == .Some(Insets { top: 16.0, right: 24.0, bottom: 16.0, left: 24.0 })
+    assert Insets.from_css("8 24 40") == .Some(Insets { top: 8.0, right: 24.0, bottom: 40.0, left: 24.0 })
+    assert Insets.from_css(" 8px, 12px 40px  4px ") == .Some(Insets { top: 8.0, right: 12.0, bottom: 40.0, left: 4.0 })
+    assert Insets.from_css("0") == .Some(Insets.uniform(0.0))
+    for invalid in ["", "wide", "1 2 3 4 5", "-4", "8 auto"] {
+        assert Insets.from_css(invalid) == .None
+    }
+}
+
+priv const WHOLE: Area = Area { x: 0, y: 0, width: 1920, height: 1080 }
+
+priv const NOWHERE: Stretch = Stretch { from: 0, to: 0 }
+priv const NO_STRUT: Strut = Strut {
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+    left_span: NOWHERE,
+    right_span: NOWHERE,
+    top_span: NOWHERE,
+    bottom_span: NOWHERE,
+}
+
+priv fn strut_of(values: Vec<u32>) -> Strut { Strut.from_values(values) ?? NO_STRUT }
+
+priv fn bottom_bar(depth: u32) -> Strut { strut_of([0, 0, 0, depth, 0, 0, 0, 0, 0, 0, 0, 1919]) }
+
+test "a bar reserves its edge" {
+    let top_bar = strut_of([0, 0, 30, 0, 0, 0, 0, 0, 0, 1919, 0, 0])
+    let none = Insets.uniform(0.0)
+    assert reserved([bottom_bar(24)], 1920, 1080, WHOLE) == Insets { bottom: 24.0, ..none }
+    assert reserved([bottom_bar(24), top_bar], 1920, 1080, WHOLE) == Insets { top: 30.0, bottom: 24.0, ..none }
+}
+
+test "the deepest strut on an edge wins" {
+    assert reserved([bottom_bar(48), bottom_bar(20)], 1920, 1080, WHOLE).bottom == 48.0
+}
+
+test "a strut only counts where it spans" {
+    let left = Area { x: 0, y: 0, width: 1920, height: 1080 }
+    let right = Area { x: 1920, y: 0, width: 1920, height: 1080 }
+    assert reserved([bottom_bar(24)], 3840, 1080, left).bottom == 24.0
+    assert reserved([bottom_bar(24)], 3840, 1080, right) == Insets.uniform(0.0)
+}
+
+test "struts are measured from the edges of the whole screen" {
+    assert reserved([bottom_bar(224)], 1920, 1280, WHOLE).bottom == 24.0
+    assert reserved([bottom_bar(100)], 1920, 1280, WHOLE) == Insets.uniform(0.0)
+}
+
+test "the older four value strut spans its whole edge" {
+    assert reserved([strut_of([0, 60, 0, 0])], 1920, 1080, WHOLE) == Insets { right: 60.0, ..Insets.uniform(0.0) }
+    assert Strut.from_values([0, 60]) == .None
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.001 }
+
+test "a collapsed stack peeks below the front toast" {
+    let geos = layout([80.0, 120.0, 60.0], false)
+    assert geos[0] == Geo { x: 0.0, y: 0.0, w: WIDTH, h: 80.0, opacity: 1.0, content_opacity: 1.0 }
+    assert near(geos[1].bottom(), 80.0 + PEEK)
+    assert near(geos[2].bottom(), 80.0 + 2.0 * PEEK)
+    assert near(geos[1].w, WIDTH * 0.9)
+    assert near(geos[1].x, WIDTH * 0.05)
+    assert geos[1].content_opacity == 0.0
+}
+
+test "an expanded stack is a column of natural heights" {
+    let geos = layout([80.0, 120.0, 60.0], true)
+    assert geos[1].y == 80.0 + GAP
+    assert geos[2].y == 80.0 + GAP + 120.0 + GAP
+    assert geos[1].h == 120.0
+    for geo in geos { assert geo.w == WIDTH && geo.content_opacity == 1.0 }
+}
+
+test "toasts past the limit are hidden and take no room" {
+    let geos = layout([50.0, 50.0, 50.0, 50.0, 50.0], true)
+    assert geos[2].opacity == 1.0
+    assert geos[3].opacity == 0.0
+    assert geos[3].y == geos[4].y
+}
+
+priv fn sample(progress: Option<u8>) -> Fields {
+    Fields {
+        app_name: "R&D <beta>",
+        summary: "Build <done>",
+        body: "<b>ok</b> &amp; fast",
+        icon: "/usr/share/icons/build.png",
+        progress,
+    }
+}
+
+test "placeholders are replaced" {
+    let fields = sample(.Some(7))
+    assert expand_plain("%a: %s", fields) == "R&D <beta>: Build <done>"
+    assert expand_plain("%I (%i)", fields) == "build.png (/usr/share/icons/build.png)"
+    assert expand_plain("%p %n%%", fields) == "[  7%] 7%"
+}
+
+test "progress placeholders are empty without progress" {
+    assert expand_plain("%s%p%n", sample(.None)) == "Build <done>"
+}
+
+test "markup keeps the body and escapes everything else" {
+    let expected = "<i>R&amp;D &lt;beta&gt;</i> Build &lt;done&gt;\n<b>ok</b> &amp; fast"
+    assert expand_markup("<i>%a</i> %s\n%b", sample(.Some(7))) == expected
+}
+
+test "text that is not a placeholder is kept" {
+    assert expand_plain("100%x done %", sample(.None)) == "100%x done %"
+    assert expand_plain("50%é", sample(.None)) == "50%é"
+}

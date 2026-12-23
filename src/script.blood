@@ -1,0 +1,53 @@
+namespace nih.notifyd
+
+/// Exports its arguments up to `--`, then starts the program after it as init's child. Exits with 127 when there is none.
+priv const START_SCRIPT: str = "while [ \"$$1\" != -- ]; do export \"$$1\"; shift; done; shift; command -v \"$$1\" >/dev/null || exit 127; exec setsid -f -- \"$$@\" </dev/null"
+
+/// A rule's program the way dunst starts it: with the notification's fields as arguments and in the environment.
+pub fn script_words(program: str, n: Notification) -> Vec<str> {
+    let timeout: u64 = if n.timeout is .After(time) { time / 1000000 } else { 0 }
+    let progress = if n.progress is .Some(percent) { "$percent" } else { "" }
+    let tag = if n.stack_tag is .Some(stack) { stack.tag.clone() } else { "" }
+    let urgency = n.urgency.name()
+    [
+        "NIH_NOTIFYD_APP_NAME=${n.app_name}",
+        "NIH_NOTIFYD_SUMMARY=${n.summary}",
+        "NIH_NOTIFYD_BODY=${n.body.text}",
+        "NIH_NOTIFYD_ICON=${n.icon}",
+        "NIH_NOTIFYD_URGENCY=$urgency",
+        "NIH_NOTIFYD_ID=${n.id}",
+        "NIH_NOTIFYD_PROGRESS=$progress",
+        "NIH_NOTIFYD_CATEGORY=${n.category ?? ""}",
+        "NIH_NOTIFYD_STACK_TAG=$tag",
+        "NIH_NOTIFYD_DESKTOP_ENTRY=${n.desktop_entry ?? ""}",
+        "NIH_NOTIFYD_TIMEOUT=$timeout",
+        "--", program.clone(), n.app_name.clone(), n.summary.clone(), n.body.text.clone(), n.icon.clone(), urgency,
+    ]
+}
+
+/// Start a rule's script without waiting for it. What it prints goes where the daemon's own messages go.
+pub fn run_script(script: str, n: Notification) needs { Heap, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !start(script_words(expand_home(script), n), .Inherit) {
+        std.sys.Stdio.eprintln("nih-notifyd: cannot run script ${quoted(script)}: not found, or not a program")
+    }
+}
+
+/// Open an address with the program the desktop has for it.
+pub fn open_link(url: str) needs { Heap, std.sys.Process, std.sys.Stdio } {
+    if !start(["--", "xdg-open", url.clone()], .Null) { std.sys.Stdio.eprintln("nih-notifyd: cannot open links: there is no xdg-open") }
+}
+
+priv fn start(words: Vec<str>, output: std.sys.Stream) -> bool needs { Heap, std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", START_SCRIPT, "sh"]
+    for word in words { command.args.push(word.clone()) }
+    command.stdout = output.clone()
+    command.stderr = output.clone()
+    use_huge_pages(true)
+    defer use_huge_pages(false)
+    let done = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return false }
+    done.status is .Code(0)
+}
+
+/// Let the kernel back this process with 2 MB pages or not. Programs it starts inherit the choice.
+pub fn use_huge_pages(yes: bool) needs { Heap } { let _ = Heap.control(41, if yes { 0 } else { 1 }, 0, 0, 0) }

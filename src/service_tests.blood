@@ -1,0 +1,33 @@
+namespace nih.notifyd
+
+priv fn called(path: str, interface: str, name: str, given: str) -> str {
+    let method = method_of(path, interface, name, given) catch { Refusal { name: error, .. } => return error }
+    "${method.interface}.${method.name}"
+}
+
+test "a call is found by its path, interface, name and arguments" {
+    assert called(PATH, "org.freedesktop.Notifications", "CloseNotification", "u") == "org.freedesktop.Notifications.CloseNotification"
+    assert called("/nowhere", "", "Notify", "") == "UnknownObject"
+    assert called(PATH, "org.example", "Notify", "") == "UnknownInterface"
+    assert called(PATH, "org.freedesktop.Notifications", "CloseLast", "") == "UnknownMethod"
+    assert called(PATH, CONTROL, "HistoryPop", "s") == "InvalidArgs"
+}
+
+test "a call may leave its interface out" {
+    assert called(PATH, "", "CloseLast", "") == "org.nihnotifyd.Control1.CloseLast"
+}
+
+test "only the tree can be looked at above the service" {
+    assert called("/org", "org.freedesktop.DBus.Introspectable", "Introspect", "") == "org.freedesktop.DBus.Introspectable.Introspect"
+    assert called("/org", CONTROL, "CloseLast", "") == "UnknownInterface"
+}
+
+test "the tree leads to the service" {
+    assert introspection("/").contains("<node name=\"org\"/>")
+    assert introspection("/org/freedesktop").contains("<node name=\"Notifications\"/>")
+    for method in METHODS {
+        assert introspection(PATH).contains("<interface name=\"${method.interface}\">")
+        assert introspection(PATH).contains("<method name=\"${method.name}\">")
+    }
+    for figure in FIGURES { assert introspection(PATH).contains("<property name=\"$figure\"") }
+}

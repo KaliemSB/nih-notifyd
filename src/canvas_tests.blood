@@ -1,0 +1,37 @@
+namespace nih.notifyd
+
+priv const BLACK: Rgba = Rgba { r: 0, g: 0, b: 0, a: 255 }
+
+priv fn Canvas.alpha_at(canvas: Canvas, x: i64, y: i64) -> u32 { canvas.pixels[(y * canvas.width + x).to_u64()] >> 24 }
+
+test "a shadow is even on both sides and level in between" {
+    let canvas = Canvas.new(500, 200)
+    canvas.shadow(Box { left: 60, top: 60, right: 440, bottom: 136 }, 14.0, 15.0, ink(BLACK, 1.0), NO_BOX)
+    for y in 0i64..200 {
+        for x in 0i64..250 { assert canvas.alpha_at(x, y) == canvas.alpha_at(499 - x, y) }
+        for x in 170i64..330 { assert canvas.alpha_at(x, y) == canvas.alpha_at(250, y) }
+    }
+    assert canvas.alpha_at(250, 98) > canvas.alpha_at(250, 60)
+    assert canvas.alpha_at(250, 60) > canvas.alpha_at(250, 30)
+}
+
+test "a shadow leaves out what is hidden" {
+    let canvas = Canvas.new(500, 200)
+    canvas.shadow(Box { left: 60, top: 60, right: 440, bottom: 136 }, 14.0, 6.0, ink(BLACK, 1.0), Box { left: 80, top: 80, right: 420, bottom: 116 })
+    assert canvas.alpha_at(80, 80) == 0
+    assert canvas.alpha_at(419, 115) == 0
+    assert canvas.alpha_at(79, 80) > 0
+    assert canvas.alpha_at(420, 115) > 0
+    assert canvas.alpha_at(250, 116) > 0
+}
+
+test "an outline is only on the edge" {
+    let canvas = Canvas.new(100, 60)
+    canvas.outline(Box { left: 0, top: 0, right: 100, bottom: 60 }, 10.0, 1, ink(BLACK, 1.0))
+    assert canvas.alpha_at(50, 0) == 255
+    assert canvas.alpha_at(50, 1) == 0
+    assert canvas.alpha_at(0, 30) == 255
+    assert canvas.alpha_at(1, 30) == 0
+    assert canvas.alpha_at(99, 30) == 255
+    assert canvas.alpha_at(0, 0) == 0
+}

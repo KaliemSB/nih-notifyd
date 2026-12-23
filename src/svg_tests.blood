@@ -1,0 +1,152 @@
+namespace nih.notifyd
+
+priv fn pixel(document: str, x: u64, y: u64) -> [u8; 4] fails { svg.Error } {
+    let drawn = svg.render(std.bytes.of_str(document), 100, 100)?
+    let at = (y * 100 + x) * 4
+    [drawn.pixels[at], drawn.pixels[at + 1], drawn.pixels[at + 2], drawn.pixels[at + 3]]
+}
+
+priv fn circle(gradient: str) -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><defs>$gradient</defs><rect width=\"100\" height=\"100\" fill=\"url(#g)\"/></svg>"
+}
+
+priv const STOPS: str = "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/>"
+
+test "a radial gradient runs from its center to its circle" {
+    let document = circle("<radialGradient id=\"g\" gradientUnits=\"userSpaceOnUse\" cx=\"50\" cy=\"50\" r=\"40\">$STOPS</radialGradient>")
+    let center = pixel(document, 50, 50)?
+    assert center[0] > 248 && center[2] < 8
+    let half = pixel(document, 70, 50)?
+    assert half[0] > 118 && half[0] < 134
+    assert pixel(document, 95, 50)? == [0u8, 0, 255, 255]
+}
+
+test "a radial gradient without attributes fills the shape's box" {
+    let document = circle("<radialGradient id=\"g\">$STOPS</radialGradient>")
+    let center = pixel(document, 50, 50)?
+    assert center[0] > 248
+    let edge = pixel(document, 98, 50)?
+    assert edge[2] > 240
+}
+
+test "an off-center focus moves the start of a radial gradient" {
+    let document = circle("<radialGradient id=\"g\" gradientUnits=\"userSpaceOnUse\" cx=\"50\" cy=\"50\" r=\"50\" fx=\"25\" fy=\"50\">$STOPS</radialGradient>")
+    let focus = pixel(document, 25, 50)?
+    assert focus[0] > 245
+    let left = pixel(document, 12, 50)?
+    let right = pixel(document, 38, 50)?
+    assert left[2] > right[2] + 60
+}
+
+test "a radial gradient takes its stops from the gradient it refers to" {
+    let document = circle("<linearGradient id=\"s\" x1=\"0\" x2=\"1\">$STOPS</linearGradient><radialGradient id=\"g\" href=\"#s\" cx=\"0.5\" cy=\"0.5\" r=\"0.5\"/>")
+    let center = pixel(document, 50, 50)?
+    assert center[0] > 248 && center[2] < 8
+    assert pixel(document, 1, 1)? == [0u8, 0, 255, 255]
+}
+
+priv fn drawing(content: str) -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">$content</svg>"
+}
+
+priv const RED: [u8; 4] = [255, 0, 0, 255]
+priv const NOTHING: [u8; 4] = [0, 0, 0, 0]
+
+test "a clip path keeps what lies inside its shapes" {
+    let document = drawing("<clipPath id=\"c\"><circle cx=\"50\" cy=\"50\" r=\"20\"/></clipPath><rect width=\"100\" height=\"100\" fill=\"#f00\" clip-path=\"url(#c)\"/>")
+    assert pixel(document, 50, 50)? == RED
+    assert pixel(document, 75, 50)? == NOTHING
+}
+
+test "a clip path measured by the shape follows the shape's box" {
+    let document = drawing("<clipPath id=\"c\" clipPathUnits=\"objectBoundingBox\"><rect width=\".5\" height=\"1\"/></clipPath><rect x=\"40\" y=\"40\" width=\"40\" height=\"40\" fill=\"#f00\" style=\"clip-path:url(#c)\"/>")
+    assert pixel(document, 50, 60)? == RED
+    assert pixel(document, 70, 60)? == NOTHING
+}
+
+test "an even-odd clip path leaves its holes out" {
+    let document = drawing("<clipPath id=\"c\"><path clip-rule=\"evenodd\" d=\"M0 0H100V100H0ZM30 30H70V70H30Z\"/></clipPath><g clip-path=\"url(#c)\"><rect width=\"100\" height=\"100\" fill=\"#f00\"/></g>")
+    assert pixel(document, 10, 10)? == RED
+    assert pixel(document, 50, 50)? == NOTHING
+}
+
+test "a clip path cut by another keeps what both keep" {
+    let document = drawing("<clipPath id=\"a\"><rect width=\"60\" height=\"100\"/></clipPath><clipPath id=\"b\" clip-path=\"url(#a)\"><rect x=\"40\" width=\"60\" height=\"100\"/></clipPath><rect width=\"100\" height=\"100\" fill=\"#f00\" clip-path=\"url(#b)\"/>")
+    assert pixel(document, 50, 50)? == RED
+    assert pixel(document, 20, 50)? == NOTHING
+    assert pixel(document, 80, 50)? == NOTHING
+}
+
+test "a mask keeps a part by how bright it is" {
+    let document = drawing("<mask id=\"m\"><rect width=\"50\" height=\"100\" fill=\"#fff\"/><rect x=\"50\" width=\"25\" height=\"100\" fill=\"#808080\"/></mask><rect width=\"100\" height=\"100\" fill=\"#f00\" mask=\"url(#m)\"/>")
+    assert pixel(document, 25, 50)? == RED
+    let half = pixel(document, 60, 50)?
+    assert half[3] > 120 && half[3] < 136
+    assert pixel(document, 90, 50)? == NOTHING
+}
+
+test "a mask by alpha takes any color" {
+    let document = drawing("<mask id=\"m\" mask-type=\"alpha\"><rect width=\"50\" height=\"100\"/></mask><rect width=\"100\" height=\"100\" fill=\"#f00\" mask=\"url(#m)\"/>")
+    assert pixel(document, 25, 50)? == RED
+    assert pixel(document, 75, 50)? == NOTHING
+}
+
+test "a pattern repeats over a shape" {
+    let document = drawing("<pattern id=\"p\" width=\"20\" height=\"20\" patternUnits=\"userSpaceOnUse\"><rect width=\"10\" height=\"20\" fill=\"#f00\"/></pattern><rect width=\"80\" height=\"100\" fill=\"url(#p)\"/>")
+    assert pixel(document, 5, 50)? == RED
+    assert pixel(document, 15, 50)? == NOTHING
+    assert pixel(document, 65, 50)? == RED
+    assert pixel(document, 85, 50)? == NOTHING
+}
+
+test "a pattern takes its content from the one it refers to" {
+    let document = drawing("<pattern id=\"a\" width=\"20\" height=\"20\" patternUnits=\"userSpaceOnUse\"><rect width=\"10\" height=\"20\" fill=\"#f00\"/></pattern><pattern id=\"p\" href=\"#a\" patternTransform=\"translate(10)\"/><rect width=\"80\" height=\"100\" fill=\"url(#p)\"/>")
+    assert pixel(document, 5, 50)? == NOTHING
+    assert pixel(document, 15, 50)? == RED
+}
+
+test "a picture inside the document is drawn in its place" {
+    let document = drawing("<image x=\"20\" y=\"20\" width=\"60\" height=\"60\" href=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAGYktHRAD/AP8A/6C9p5MAAAAHdElNRQfqDBYWEipwbRHBAAAAJXRFWHRkYXRlOmNyZWF0ZQAyMDI2LTEyLTIyVDIyOjE4OjQyKzAwOjAwfJxFYAAAACV0RVh0ZGF0ZTptb2RpZnkAMjAyNi0xMi0yMlQyMjoxODo0MiswMDowMA3B/dwAAAAodEVYdGRhdGU6dGltZXN0YW1wADIwMjYtMTItMjJUMjI6MTg6NDIrMDA6MDBa1NwDAAAAFUlEQVQI12P4z8Dwn4Hh/38mBigAADPwA/92u/drAAAAAElFTkSuQmCC\"/>")
+    assert pixel(document, 25, 50)? == RED
+    assert pixel(document, 75, 50)? == [0u8, 0, 255, 255]
+    assert pixel(document, 10, 50)? == NOTHING
+}
+
+test "a picture outside the document is left out" {
+    assert pixel(drawing("<image width=\"100\" height=\"100\" href=\"/etc/passwd\"/>"), 50, 50)? == NOTHING
+}
+
+test "a blur spreads a shape past its edge" {
+    let document = drawing("<filter id=\"f\" x=\"-1\" y=\"-1\" width=\"3\" height=\"3\"><feGaussianBlur stdDeviation=\"5\"/></filter><rect x=\"30\" y=\"30\" width=\"40\" height=\"40\" fill=\"#f00\" filter=\"url(#f)\"/>")
+    assert pixel(document, 50, 50)?[3] > 250
+    let edge = pixel(document, 30, 50)?
+    assert edge[3] > 118 && edge[3] < 148
+    let past = pixel(document, 24, 50)?
+    assert past[3] > 10 && past[3] < 60
+}
+
+test "a color matrix changes colors" {
+    let document = drawing("<filter id=\"f\" color-interpolation-filters=\"sRGB\"><feColorMatrix values=\"0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0\"/></filter><rect width=\"100\" height=\"100\" fill=\"#f00\" filter=\"url(#f)\"/>")
+    assert pixel(document, 50, 50)? == [0u8, 0, 255, 255]
+}
+
+test "a dashed outline has gaps" {
+    let document = drawing("<path d=\"M0 50H100\" stroke=\"#f00\" stroke-width=\"10\" stroke-dasharray=\"20 10\"/>")
+    assert pixel(document, 10, 50)? == RED
+    assert pixel(document, 25, 50)? == NOTHING
+    assert pixel(document, 40, 50)? == RED
+    let moved = drawing("<path d=\"M0 50H100\" stroke=\"#f00\" stroke-width=\"10\" stroke-dasharray=\"20 10\" stroke-dashoffset=\"20\"/>")
+    assert pixel(moved, 5, 50)? == NOTHING
+    assert pixel(moved, 15, 50)? == RED
+}
+
+test "references that lead back to themselves end" {
+    let clip = drawing("<clipPath id=\"c\" clip-path=\"url(#c)\"><rect width=\"50\" height=\"100\" clip-path=\"url(#c)\"/></clipPath><rect width=\"100\" height=\"100\" fill=\"#f00\" clip-path=\"url(#c)\"/>")
+    assert pixel(clip, 75, 50)? == NOTHING
+    let mask = drawing("<mask id=\"m\"><rect width=\"100\" height=\"100\" fill=\"#fff\" mask=\"url(#m)\"/></mask><rect width=\"100\" height=\"100\" fill=\"#f00\" mask=\"url(#m)\"/>")
+    let _ = pixel(mask, 50, 50)?
+    let pattern = drawing("<pattern id=\"p\" href=\"#p\" width=\"10\" height=\"10\" patternUnits=\"userSpaceOnUse\"><rect width=\"10\" height=\"10\" fill=\"url(#p)\"/></pattern><rect width=\"100\" height=\"100\" fill=\"url(#p)\"/>")
+    assert pixel(pattern, 50, 50)? == NOTHING
+    let group = drawing("<g id=\"g\"><use href=\"#g\" clip-path=\"url(#c)\"/><clipPath id=\"c\"><use href=\"#g\"/></clipPath></g>")
+    assert pixel(group, 50, 50)? == NOTHING
+}

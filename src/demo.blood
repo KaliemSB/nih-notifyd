@@ -1,0 +1,28 @@
+namespace nih.notifyd
+
+/// Time between two sample notifications, in nanoseconds.
+pub const SAMPLE_PAUSE: u64 = 1200000000
+
+/// Sample notifications for `--demo`, exercising each part of a toast.
+pub fn samples() -> Vec<Incoming> {
+    [
+        demo_notification(1, "Event created", "Sunday, December 3 at 9:00 AM", ["undo", "Undo"], []),
+        demo_notification(
+            2, "Build finished",
+            "Compiled with <b>no warnings</b>. Longer descriptions wrap onto several lines and the toast grows to fit them.",
+            [], [Hint { name: "category", value: .Text { v: "transfer.complete" } }],
+        ),
+        demo_notification(3, "Incoming call", "Ada Lovelace", ["decline", "Decline", "answer", "Answer"], []),
+        demo_notification(4, "Uploading…", "", [], [
+            Hint { name: "category", value: .Text { v: "transfer" } }, Hint { name: "value", value: .Signed { v: 62 } },
+        ]),
+        demo_notification(5, "Battery low", "", [], [Hint { name: "urgency", value: .Byte { v: 2 } }]),
+    ]
+}
+
+priv fn demo_notification(id: u32, summary: str, body: str, move actions: Vec<str>, move hints: Vec<Hint>) -> Incoming {
+    let request = Request {
+        app_name: "demo", app_icon: "", summary: summary.clone(), body: body.clone(), actions, hints, expire_timeout: 0,
+    }
+    Incoming.from_request(id, request, 0)
+}

@@ -1,0 +1,52 @@
+namespace nih.notifyd
+
+priv fn letters(levels: Vec<u8>) -> Vec<Glyph> {
+    let out: Vec<Glyph> = []
+    for i in 0..levels.len() {
+        out.push(Glyph { face: 0, id: 0, index: i, x: 0.0, y: 0.0, advance: 10.0, offset: 0.0, level: levels[i] })
+    }
+    out
+}
+
+priv fn order(levels: Vec<u8>) -> Vec<u64> {
+    let row = letters(levels)
+    let _ = arrange_row(mut row)
+    let out: Vec<u64> = []
+    for glyph in row { out.push(glyph.index) }
+    out
+}
+
+test "left to right text has no levels" {
+    provide { Bidi } {
+        assert direction_levels("Hello, wörld 123") == []
+    }
+}
+
+test "a line takes the direction of its first letter" {
+    provide { Bidi } {
+        assert direction_levels("אב c") == [1, 1, 1, 1, 1, 2]
+        assert direction_levels("c אב") == [0, 0, 1, 1, 1, 1]
+        assert direction_levels("א 12") == [1, 1, 1, 2, 2]
+    }
+}
+
+test "right to left parts are turned around and the parts inside them back" {
+    assert order([0, 0, 0]) == [0, 1, 2]
+    assert order([1, 1, 1]) == [2, 1, 0]
+    assert order([0, 1, 1, 0]) == [0, 2, 1, 3]
+    assert order([1, 1, 2, 2, 1]) == [4, 2, 3, 1, 0]
+}
+
+test "an arranged row starts at the left" {
+    let row = letters([1, 1, 1])
+    assert arrange_row(mut row) == 30.0
+    assert row[0].x == 0.0
+    assert row[2].x == 20.0
+}
+
+test "a script's own family comes before the common ones" {
+    assert families_for("Arab", "en")[0] == "Noto Sans Arabic"
+    assert families_for("Latn", "en")[0] == "Noto Sans"
+    assert families_for("Hani", "pt-br")[0] == "Noto Sans CJK SC"
+    assert families_for("Hani", "ja")[0] == "Noto Sans CJK JP"
+}

@@ -15,7 +15,6 @@ repo="KaliemSB/nih-notifyd"
 asset="nih-notifyd-x86_64-linux.tar.gz"
 install_dir="${NIH_NOTIFYD_INSTALL_DIR:-$HOME/.local/bin}"
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nih/notifyd"
-min_glibc="2.44"
 
 if [ -t 1 ]; then
     bold=$'\033[1m' dim=$'\033[2m' red=$'\033[31m' green=$'\033[32m' yellow=$'\033[33m' reset=$'\033[0m'
@@ -37,12 +36,6 @@ fi
 [ "$(uname -s)" = "Linux" ] || fail "nih-notifyd runs on Linux only (X11)."
 [ "$(uname -m)" = "x86_64" ] || fail "There is no prebuilt binary for $(uname -m). Build from source: https://github.com/$repo#build"
 
-# The binaries are built on Arch Linux and need its recent glibc.
-glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
-if [ -n "$glibc" ] && [ "$(printf '%s\n%s\n' "$min_glibc" "$glibc" | sort -V | head -n1)" != "$min_glibc" ]; then
-    fail "The prebuilt binary needs glibc $min_glibc or newer; this system has $glibc. Build from source instead: https://github.com/$repo#build"
-fi
-
 for tool in curl tar sha256sum; do
     command -v "$tool" >/dev/null || fail "$tool is required."
 done
@@ -62,6 +55,19 @@ curl -fsSL "$base/$asset.sha256" -o "$tmp/$asset.sha256" || fail "Could not down
 (cd "$tmp" && sha256sum --check --status "$asset.sha256") || fail "Checksum mismatch: the download is corrupt."
 
 tar -xzf "$tmp/$asset" -C "$tmp"
+
+# Before anything is replaced: a version that works stays when the new one could not start.
+missing="$({ LC_ALL=C ldd "$tmp/nih-notifyd/nih-notifyd" 2>&1 || true; } | sed -n "s/.*version \`\(GLIBC_[0-9.]*\)' not found.*/\1/p; s/^[[:space:]]*\([^[:space:]]*\) => not found.*/\1/p" | LC_ALL=C sort -u | paste -sd ' ')"
+case "$missing" in
+    "") ;;
+    *GLIBC_*) fail "The prebuilt binary needs a newer C library than this system has (${missing%% lib*}). Build from source instead: https://github.com/$repo#build" ;;
+    *) fail "These libraries are missing: $missing
+  Arch:           pacman -S libxcb xcb-util-cursor dbus freetype2 harfbuzz fribidi fontconfig
+  Debian, Ubuntu: apt install libxcb-shape0 libxcb-randr0 libxcb-screensaver0 libxcb-cursor0 libdbus-1-3 libfreetype6 libharfbuzz0b libfribidi0 libfontconfig1
+  Fedora:         dnf install libxcb xcb-util-cursor dbus-libs freetype harfbuzz fribidi fontconfig
+Install them and run this again." ;;
+esac
+
 mkdir -p "$install_dir"
 install -m 755 "$tmp/nih-notifyd/nih-notifyd" "$tmp/nih-notifyd/nih-notifyctl" "$install_dir/"
 
@@ -78,11 +84,7 @@ case ":$PATH:" in
     export PATH=\"$install_dir:\$PATH\"" ;;
 esac
 
-# Runtime requirements the binary cannot check before it starts.
-# Not `grep -q`: it stops reading early, ldconfig dies of SIGPIPE, and pipefail fails the test.
-if ! ldconfig -p 2>/dev/null | grep 'libvulkan\.so\.1' >/dev/null; then
-    warn "No Vulkan loader found (libvulkan.so.1). nih-notifyd renders with Vulkan: install vulkan-icd-loader and your GPU's Vulkan driver."
-fi
+# What the binary cannot check before it starts.
 if ! pgrep -x picom >/dev/null && ! pgrep -x compton >/dev/null && ! pgrep -x xcompmgr >/dev/null; then
     warn "No compositor seems to be running. Toasts need one, such as picom."
 fi

@@ -1,0 +1,698 @@
+namespace nih.notifyd
+
+@derive(Copy, Eq, std.Show, std.Default)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// Red, green and blue, gamma-encoded sRGB in 0 to 1, or three coordinates of another space.
+@derive(Copy)
+priv struct Triple {
+    x: f64
+    y: f64
+    z: f64
+}
+
+@derive(Copy)
+priv struct Matrix {
+    x: Triple
+    y: Triple
+    z: Triple
+}
+
+/// A color space CSS functions write colors in.
+@derive(Copy, Eq)
+priv enum Space {
+    Rgb
+    Hsl
+    Hsv
+    Hwb
+    Lab
+    Lch
+    Oklab
+    Oklch
+    Srgb
+    SrgbLinear
+    A98
+    DisplayP3
+    DisplayP3Linear
+    Prophoto
+    Rec2020
+    XyzD50
+    XyzD65
+}
+
+/// How a component is written: the scale of a bare number and of a percentage.
+@derive(Copy, Eq)
+priv enum Scale {
+    Byte
+    Angle
+    Hundredth
+    Lightness
+    LabAxis
+    LchChroma
+    OkLightness
+    OkAxis
+    OkChroma
+    Fraction
+}
+
+priv const MAX_COLOR_DEPTH: u64 = 32
+priv const MAX_CALC_DEPTH: u64 = 65
+priv const PI: f64 = 3.141592653589793
+
+/// Read a CSS color: hex, a name, any CSS Color 4 function, or a bare `H S% L%` as shadcn/ui themes before Tailwind 4 write it.
+pub fn parse_color(text: str) -> Option<Rgba> {
+    let trimmed = text.trim()
+    if color_at_depth(trimmed, 0) is .Some(found) { return .Some(to_bytes(found.0, found.1)) }
+    if trimmed.len() == 0 || trimmed.contains("(") || trimmed.contains("#") { return .None }
+    let (rgb, alpha) = color_at_depth("hsl($trimmed)", 0)?
+    .Some(to_bytes(rgb, alpha))
+}
+
+priv fn to_bytes(rgb: Triple, alpha: f64) -> Rgba {
+    Rgba { r: channel(rgb.x), g: channel(rgb.y), b: channel(rgb.z), a: channel(alpha) }
+}
+
+priv fn channel(v: f64) -> u8 {
+    if v.is_nan() { 0 } else { (std.f64.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+}
+
+priv fn color_at_depth(text: str, depth: u64) -> Option<(Triple, f64)> {
+    if depth > MAX_COLOR_DEPTH { return .None }
+    let s = text.trim()
+    if is_word(s, "transparent") { return .Some((Triple { x: 0.0, y: 0.0, z: 0.0 }, 0.0)) }
+    let hex = if s.starts_with("#") { s.clone() } else { "#$s" }
+    if color.parse_hex(hex) is .Some(packed) { return .Some(unpack(packed)) }
+    if color.lookup_named(s) is .Some(packed) { return .Some(unpack(packed)) }
+    if s.starts_with("#") || !s.ends_with(")") { return .None }
+    let open = find_from(s, "(", 0)?
+    let name = lower(s[0..open].trim())
+    let words = Words { text: s[open + 1..s.len() - 1].clone(), at: 0 }
+    let _ = words.skip_space()
+    let from: Option<(Triple, f64)> = .None
+    let start = words.at
+    if words.next() is .Some(word) && is_word(word, "from") && words.skip_space() {
+        let origin = words.next()?
+        if !words.skip_space() { return .None }
+        from = .Some(color_at_depth(origin, depth + 1)?)
+    } else {
+        words.at = start
+    }
+    let space = if name == "color" {
+        let profile = profile_named(lower(words.next()?))?
+        let _ = words.skip_space()
+        profile
+    } else {
+        function_named(name)?
+    }
+    components(space, mut words, from)
+}
+
+priv fn unpack(packed: u32) -> (Triple, f64) {
+    let part = Triple {
+        x: ((packed >> 24) & 255).to_f64() / 255.0,
+        y: ((packed >> 16) & 255).to_f64() / 255.0,
+        z: ((packed >> 8) & 255).to_f64() / 255.0,
+    }
+    (part, (packed & 255).to_f64() / 255.0)
+}
+
+priv fn function_named(name: str) -> Option<Space> {
+    match name {
+        "rgb" | "rgba" => .Some(.Rgb),
+        "hsl" | "hsla" => .Some(.Hsl),
+        "hsv" | "hsva" => .Some(.Hsv),
+        "hwb" | "hwba" => .Some(.Hwb),
+        "lab" => .Some(.Lab),
+        "lch" => .Some(.Lch),
+        "oklab" => .Some(.Oklab),
+        "oklch" => .Some(.Oklch),
+        _ => .None,
+    }
+}
+
+priv fn profile_named(name: str) -> Option<Space> {
+    match name {
+        "srgb" => .Some(.Srgb),
+        "srgb-linear" => .Some(.SrgbLinear),
+        "a98-rgb" => .Some(.A98),
+        "display-p3" => .Some(.DisplayP3),
+        "display-p3-linear" => .Some(.DisplayP3Linear),
+        "prophoto-rgb" => .Some(.Prophoto),
+        "rec2020" => .Some(.Rec2020),
+        "xyz-d50" => .Some(.XyzD50),
+        "xyz" | "xyz-d65" => .Some(.XyzD65),
+        _ => .None,
+    }
+}
+
+priv fn Space.scales(space: Space) -> (Scale, Scale, Scale) {
+    match space {
+        .Rgb => (.Byte, .Byte, .Byte),
+        .Hsl | .Hsv | .Hwb => (.Angle, .Hundredth, .Hundredth),
+        .Lab => (.Lightness, .LabAxis, .LabAxis),
+        .Lch => (.Lightness, .LchChroma, .Angle),
+        .Oklab => (.OkLightness, .OkAxis, .OkAxis),
+        .Oklch => (.OkLightness, .OkChroma, .Angle),
+        _ => (.Fraction, .Fraction, .Fraction),
+    }
+}
+
+/// The names relative colors use for the origin's components.
+priv fn Space.names(space: Space) -> (str, str, str) {
+    match space {
+        .Hsl => ("h", "s", "l"),
+        .Hsv => ("h", "s", "v"),
+        .Hwb => ("h", "w", "b"),
+        .Lab | .Oklab => ("l", "a", "b"),
+        .Lch | .Oklch => ("l", "c", "h"),
+        .XyzD50 | .XyzD65 => ("x", "y", "z"),
+        _ => ("r", "g", "b"),
+    }
+}
+
+/// A component as written, turned into the unit its space computes in.
+priv fn Scale.read(scale: Scale, value: f64, percent: bool) -> f64 {
+    match scale {
+        .Byte => if percent { value } else { value / 255.0 },
+        .Hundredth => if percent { value } else { value / 100.0 },
+        .Lightness => std.f64.clamp(if percent { value * 100.0 } else { value }, 0.0, 100.0),
+        .LabAxis => if percent { value * 125.0 } else { value },
+        .LchChroma => std.f64.max(if percent { value * 150.0 } else { value }, 0.0),
+        .OkLightness => std.f64.clamp(value, 0.0, 1.0),
+        .OkAxis => if percent { value * 0.4 } else { value },
+        .OkChroma => std.f64.max(if percent { value * 0.4 } else { value }, 0.0),
+        .Angle | .Fraction => value,
+    }
+}
+
+/// The bare number a relative color sees for a component of its origin.
+priv fn Scale.write(scale: Scale, value: f64) -> f64 {
+    match scale {
+        .Byte => value * 255.0,
+        .Hundredth => value * 100.0,
+        _ => value,
+    }
+}
+
+/// A component's name in a relative color, and its value there.
+priv struct Variable {
+    name: str
+    value: f64
+}
+
+priv fn components(space: Space, mut words: Words, from: Option<(Triple, f64)>) -> Option<(Triple, f64)> {
+    let relative = from is .Some(_)
+    let (first, second, third) = space.scales()
+    let variables: Vec<Variable> = []
+    if from is .Some(origin) {
+        let (a, b, c) = space.names()
+        let parts = space.from_srgb(origin.0)
+        variables.push(Variable { name: a, value: first.write(parts.x) })
+        variables.push(Variable { name: b, value: second.write(parts.y) })
+        variables.push(Variable { name: c, value: third.write(parts.z) })
+        variables.push(Variable { name: "alpha", value: origin.1 })
+    }
+    let x = words.next()?
+    if !words.skip_separator(relative) { return .None }
+    let y = words.next()?
+    if !words.skip_separator(relative) { return .None }
+    let z = words.next()?
+    let spaced = words.skip_space()
+    let alpha = if from is .Some(origin) { origin.1 } else { 1.0 }
+    if !words.at_end() {
+        let slashed = words.skip_alpha_mark(relative)
+        if !slashed && (relative || !spaced) { return .None }
+        let word = words.next()?
+        let _ = words.skip_space()
+        if !words.at_end() { return .None }
+        alpha = component(word, .Fraction, variables)?
+    }
+    let parts = Triple {
+        x: component(x, first, variables)?,
+        y: component(y, second, variables)?,
+        z: component(z, third, variables)?,
+    }
+    .Some((space.to_srgb(parts), std.f64.clamp(alpha, 0.0, 1.0)))
+}
+
+priv fn component(word: str, scale: Scale, variables: Vec<Variable>) -> Option<f64> {
+    if is_word(word, "none") { return .Some(scale.read(0.0, false)) }
+    if scale == .Angle {
+        if angle(word) is .Some(degrees) { return .Some(degrees) }
+    } else if word.ends_with("%") {
+        let value = number(word[0..word.len() - 1])?
+        return .Some(scale.read(value / 100.0, true))
+    }
+    if number(word) is .Some(value) { return .Some(scale.read(value, false)) }
+    let name = lower(word)
+    for variable in variables {
+        if variable.name == name { return .Some(scale.read(variable.value, false)) }
+    }
+    if variables.len() == 0 || !name.starts_with("calc(") || !name.ends_with(")") { return .None }
+    let calc = Calc { text: name[5..name.len() - 1].clone(), at: 0 }
+    let value = calc.sum(variables, 0)?
+    calc.skip_space()
+    if calc.at < calc.text.len() || !value.is_finite() { return .None }
+    .Some(scale.read(value, false))
+}
+
+priv fn angle(word: str) -> Option<f64> {
+    let text = lower(word)
+    let n = text.len()
+    if text.ends_with("deg") { return number(text[0..n - 3]) }
+    if text.ends_with("grad") { return .Some(number(text[0..n - 4])? * 0.9) }
+    if text.ends_with("rad") { return .Some(number(text[0..n - 3])? * 180.0 / PI) }
+    if text.ends_with("turn") { return .Some(number(text[0..n - 4])? * 360.0) }
+    number(text)
+}
+
+/// The words of a color function, split at spaces, commas and slashes outside parentheses.
+priv struct Words {
+    text: str
+    at: u64
+}
+
+priv fn Words.at_end(words: Words) -> bool { words.at >= words.text.len() }
+
+priv fn Words.next(mut words: Words) -> Option<str> {
+    let bytes: [u8] = words.text
+    let start = words.at
+    let nesting: u64 = 0
+    let end = start
+    while end < bytes.len() {
+        let b = bytes[end]
+        if b == '(' {
+            nesting += 1
+        } else if b == ')' {
+            if nesting > 0 { nesting -= 1 }
+        } else if nesting == 0 && (is_space(b) || b == ',' || b == '/') {
+            break
+        }
+        end += 1
+    }
+    if end == start { return .None }
+    words.at = end
+    .Some(words.text[start..end].clone())
+}
+
+priv fn Words.skip_space(mut words: Words) -> bool {
+    let bytes: [u8] = words.text
+    let start = words.at
+    while words.at < bytes.len() && is_space(bytes[words.at]) { words.at += 1 }
+    words.at > start
+}
+
+/// Between components: spaces, with one comma allowed unless the color is relative.
+priv fn Words.skip_separator(mut words: Words, relative: bool) -> bool {
+    let spaced = words.skip_space()
+    if relative { return spaced }
+    words.skip_mark(',') || spaced
+}
+
+priv fn Words.skip_alpha_mark(mut words: Words, relative: bool) -> bool {
+    words.skip_mark('/') || (!relative && words.skip_mark(','))
+}
+
+priv fn Words.skip_mark(mut words: Words, mark: u8) -> bool {
+    let bytes: [u8] = words.text
+    if words.at >= bytes.len() || bytes[words.at] != mark { return false }
+    words.at += 1
+    let _ = words.skip_space()
+    true
+}
+
+/// A `calc()` expression over the components of a relative color.
+priv struct Calc {
+    text: str
+    at: u64
+}
+
+priv fn Calc.skip_space(mut calc: Calc) {
+    let bytes: [u8] = calc.text
+    while calc.at < bytes.len() && is_space(bytes[calc.at]) { calc.at += 1 }
+}
+
+priv fn Calc.take(mut calc: Calc, mark: u8) -> bool {
+    calc.skip_space()
+    let bytes: [u8] = calc.text
+    if calc.at >= bytes.len() || bytes[calc.at] != mark { return false }
+    calc.at += 1
+    true
+}
+
+priv fn Calc.sum(mut calc: Calc, variables: Vec<Variable>, depth: u64) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH { return .None }
+    let total = calc.product(variables, depth)?
+    while true {
+        if calc.take('+') {
+            total += calc.product(variables, depth)?
+        } else if calc.take('-') {
+            total -= calc.product(variables, depth)?
+        } else {
+            break
+        }
+    }
+    .Some(total)
+}
+
+priv fn Calc.product(mut calc: Calc, variables: Vec<Variable>, depth: u64) -> Option<f64> {
+    let total = calc.factor(variables, depth)?
+    while true {
+        if calc.take('*') {
+            total *= calc.factor(variables, depth)?
+        } else if calc.take('/') {
+            total /= calc.factor(variables, depth)?
+        } else {
+            break
+        }
+    }
+    .Some(total)
+}
+
+priv fn Calc.factor(mut calc: Calc, variables: Vec<Variable>, depth: u64) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH { return .None }
+    if calc.take('-') { return .Some(0.0 - calc.factor(variables, depth + 1)?) }
+    if calc.take('+') { return calc.factor(variables, depth + 1) }
+    if calc.take('(') {
+        let value = calc.sum(variables, depth + 1)?
+        return if calc.take(')') { .Some(value) } else { .None }
+    }
+    calc.skip_space()
+    let bytes: [u8] = calc.text
+    let start = calc.at
+    while calc.at < bytes.len() && std.text.is_ascii_lower(bytes[calc.at]) { calc.at += 1 }
+    if calc.at > start {
+        let name = calc.text[start..calc.at]
+        for variable in variables {
+            if variable.name == name { return .Some(variable.value) }
+        }
+        return .None
+    }
+    while calc.at < bytes.len() {
+        let b = bytes[calc.at]
+        let exponent_sign = (b == '+' || b == '-') && calc.at > start && bytes[calc.at - 1] == 'e'
+        if !((b >= '0' && b <= '9') || b == '.' || b == 'e' || exponent_sign) { break }
+        calc.at += 1
+    }
+    number(calc.text[start..calc.at])
+}
+
+priv fn triple(x: f64, y: f64, z: f64) -> Triple { Triple { x, y, z } }
+
+priv fn Matrix.apply(m: Matrix, v: Triple) -> Triple {
+    Triple {
+        x: m.x.x * v.x + m.x.y * v.y + m.x.z * v.z,
+        y: m.y.x * v.x + m.y.y * v.y + m.y.z * v.z,
+        z: m.z.x * v.x + m.z.y * v.y + m.z.z * v.z,
+    }
+}
+
+priv const LINEAR_TO_XYZ_D65: Matrix = Matrix {
+    x: Triple { x: 0.4124564, y: 0.3575761, z: 0.1804375 },
+    y: Triple { x: 0.2126729, y: 0.7151522, z: 0.0721750 },
+    z: Triple { x: 0.0193339, y: 0.1191920, z: 0.9503041 },
+}
+priv const XYZ_D65_TO_LINEAR: Matrix = Matrix {
+    x: Triple { x: 3.2404542, y: -1.5371385, z: -0.4985314 },
+    y: Triple { x: -0.9692660, y: 1.8760108, z: 0.0415560 },
+    z: Triple { x: 0.0556434, y: -0.2040259, z: 1.0572252 },
+}
+priv const LINEAR_TO_XYZ_D50: Matrix = Matrix {
+    x: Triple { x: 0.4360747, y: 0.3850649, z: 0.1430804 },
+    y: Triple { x: 0.2225045, y: 0.7168786, z: 0.0606169 },
+    z: Triple { x: 0.0139322, y: 0.0971045, z: 0.7141733 },
+}
+priv const XYZ_D50_TO_LINEAR: Matrix = Matrix {
+    x: Triple { x: 3.1338561, y: -1.6168667, z: -0.4906146 },
+    y: Triple { x: -0.9787684, y: 1.9161415, z: 0.0334540 },
+    z: Triple { x: 0.0719453, y: -0.2289914, z: 1.4052427 },
+}
+priv const LINEAR_TO_P3: Matrix = Matrix {
+    x: Triple { x: 0.82246197, y: 0.17753803, z: 0.0 },
+    y: Triple { x: 0.0331942, y: 0.9668058, z: 0.0 },
+    z: Triple { x: 0.01708263, y: 0.07239744, z: 0.9105199 },
+}
+priv const P3_TO_LINEAR: Matrix = Matrix {
+    x: Triple { x: 1.2249402, y: -0.22494018, z: 0.0 },
+    y: Triple { x: -0.042056955, y: 1.0420569, z: 0.0 },
+    z: Triple { x: -0.019637555, y: -0.078636045, z: 1.0982736 },
+}
+priv const LINEAR_TO_A98: Matrix = Matrix {
+    x: Triple { x: 0.7151256, y: 0.28487438, z: 0.0 },
+    y: Triple { x: 0.0, y: 1.0, z: 0.0 },
+    z: Triple { x: 0.0, y: 0.041161947, z: 0.95883805 },
+}
+priv const A98_TO_LINEAR: Matrix = Matrix {
+    x: Triple { x: 1.3983557, y: -0.39835575, z: 0.0 },
+    y: Triple { x: 0.0, y: 1.0, z: 0.0 },
+    z: Triple { x: 0.0, y: -0.04292899, z: 1.0429289 },
+}
+priv const LINEAR_TO_REC2020: Matrix = Matrix {
+    x: Triple { x: 0.6274038959346991, y: 0.3292830383778837, z: 0.04331306568741723 },
+    y: Triple { x: 0.06909728935823208, y: 0.9195403950754588, z: 0.01136231556630918 },
+    z: Triple { x: 0.01639143887515028, y: 0.08801330787722576, z: 0.895595253247624 },
+}
+priv const REC2020_TO_LINEAR: Matrix = Matrix {
+    x: Triple { x: 1.6604910021084344, y: -0.5876411387885495, z: -0.07284986331988488 },
+    y: Triple { x: -0.12455047452159074, y: 1.1328998971259602, z: -0.008349422604369477 },
+    z: Triple { x: -0.0181507633549053, y: -0.10057889800800738, z: 1.1187296613629127 },
+}
+priv const D50_TO_PROPHOTO: Matrix = Matrix {
+    x: Triple { x: 1.3457868816471583, y: -0.25557208737979464, z: -0.05110186497554526 },
+    y: Triple { x: -0.5446307051249019, y: 1.5082477428451468, z: 0.02052744743642139 },
+    z: Triple { x: 0.0, y: 0.0, z: 1.2119675456389452 },
+}
+priv const PROPHOTO_TO_D50: Matrix = Matrix {
+    x: Triple { x: 0.7977666449006423, y: 0.13518129740053308, z: 0.0313477341283922 },
+    y: Triple { x: 0.2880748288194013, y: 0.711835234241873, z: 0.00008993693872564 },
+    z: Triple { x: 0.0, y: 0.0, z: 0.8251046025104602 },
+}
+priv const LINEAR_TO_LMS: Matrix = Matrix {
+    x: Triple { x: 0.4122214708, y: 0.5363325363, z: 0.0514459929 },
+    y: Triple { x: 0.2119034982, y: 0.6806995451, z: 0.1073969566 },
+    z: Triple { x: 0.0883024619, y: 0.2817188376, z: 0.6299787005 },
+}
+priv const LMS_TO_LINEAR: Matrix = Matrix {
+    x: Triple { x: 4.0767416621, y: -3.3077115913, z: 0.2309699292 },
+    y: Triple { x: -1.2684380046, y: 2.6097574011, z: -0.3413193965 },
+    z: Triple { x: -0.0041960863, y: -0.7034186147, z: 1.7076147010 },
+}
+priv const LMS_TO_OKLAB: Matrix = Matrix {
+    x: Triple { x: 0.2104542553, y: 0.7936177850, z: -0.0040720468 },
+    y: Triple { x: 1.9779984951, y: -2.4285922050, z: 0.4505937099 },
+    z: Triple { x: 0.0259040371, y: 0.7827717662, z: -0.8086757660 },
+}
+priv const OKLAB_TO_LMS: Matrix = Matrix {
+    x: Triple { x: 1.0, y: 0.3963377774, z: 0.2158037573 },
+    y: Triple { x: 1.0, y: -0.1055613458, z: -0.0638541728 },
+    z: Triple { x: 1.0, y: -0.0894841775, z: -1.2914855480 },
+}
+
+/// The curve a space encodes light with.
+@derive(Copy, Eq)
+priv enum Curve {
+    Srgb
+    A98
+    Prophoto
+    Rec2020
+}
+
+priv const A98_GAMMA: f64 = 2.19921875
+priv const REC2020_ALPHA: f64 = 1.09929682680944
+priv const REC2020_BETA: f64 = 0.018053968510807
+
+priv fn Curve.decode_one(curve: Curve, v: f64) -> f64 {
+    let a = v.abs()
+    let light = match curve {
+        .Srgb => if a <= 0.04045 { a / 12.92 } else { std.f64.pow((a + 0.055) / 1.055, 2.4) },
+        .A98 => std.f64.pow(a, A98_GAMMA),
+        .Prophoto => if a <= 0.03125 { a / 16.0 } else { std.f64.pow(a, 1.8) },
+        .Rec2020 => {
+            if a < 4.5 * REC2020_BETA {
+                a / 4.5
+            } else {
+                std.f64.pow((a + REC2020_ALPHA - 1.0) / REC2020_ALPHA, 1.0 / 0.45)
+            }
+        }
+    }
+    std.f64.copysign(light, v)
+}
+
+priv fn Curve.encode_one(curve: Curve, v: f64) -> f64 {
+    let a = v.abs()
+    let signal = match curve {
+        .Srgb => if a > 0.0031308 { 1.055 * std.f64.pow(a, 1.0 / 2.4) - 0.055 } else { 12.92 * a },
+        .A98 => std.f64.pow(a, 1.0 / A98_GAMMA),
+        .Prophoto => if a >= 0.001953125 { std.f64.pow(a, 1.0 / 1.8) } else { 16.0 * a },
+        .Rec2020 => {
+            if a < REC2020_BETA {
+                4.5 * a
+            } else {
+                REC2020_ALPHA * std.f64.pow(a, 0.45) - (REC2020_ALPHA - 1.0)
+            }
+        }
+    }
+    std.f64.copysign(signal, v)
+}
+
+priv fn Curve.decode(curve: Curve, v: Triple) -> Triple {
+    triple(curve.decode_one(v.x), curve.decode_one(v.y), curve.decode_one(v.z))
+}
+
+priv fn Curve.encode(curve: Curve, v: Triple) -> Triple {
+    triple(curve.encode_one(v.x), curve.encode_one(v.y), curve.encode_one(v.z))
+}
+
+priv fn Space.to_srgb(space: Space, v: Triple) -> Triple {
+    match space {
+        .Rgb | .Srgb => v,
+        .Hsl => hsl_to_rgb(v),
+        .Hsv => hsv_to_rgb(v),
+        .Hwb => hwb_to_rgb(v),
+        .Lch => Space.Lab.to_srgb(from_polar(v)),
+        .Oklch => Space.Oklab.to_srgb(from_polar(v)),
+        .Lab => Curve.Srgb.encode(XYZ_D50_TO_LINEAR.apply(lab_to_xyz(v))),
+        .Oklab => {
+            let lms = OKLAB_TO_LMS.apply(v)
+            Curve.Srgb.encode(LMS_TO_LINEAR.apply(triple(cube(lms.x), cube(lms.y), cube(lms.z))))
+        }
+        .SrgbLinear => Curve.Srgb.encode(v),
+        .A98 => Curve.Srgb.encode(A98_TO_LINEAR.apply(Curve.A98.decode(v))),
+        .DisplayP3 => Curve.Srgb.encode(P3_TO_LINEAR.apply(Curve.Srgb.decode(v))),
+        .DisplayP3Linear => Curve.Srgb.encode(P3_TO_LINEAR.apply(v)),
+        .Prophoto => Curve.Srgb.encode(XYZ_D50_TO_LINEAR.apply(PROPHOTO_TO_D50.apply(Curve.Prophoto.decode(v)))),
+        .Rec2020 => Curve.Srgb.encode(REC2020_TO_LINEAR.apply(Curve.Rec2020.decode(v))),
+        .XyzD50 => Curve.Srgb.encode(XYZ_D50_TO_LINEAR.apply(v)),
+        .XyzD65 => Curve.Srgb.encode(XYZ_D65_TO_LINEAR.apply(v)),
+    }
+}
+
+priv fn Space.from_srgb(space: Space, v: Triple) -> Triple {
+    let linear = Curve.Srgb.decode(v)
+    match space {
+        .Rgb | .Srgb => v,
+        .Hsl => rgb_to_hsl(v),
+        .Hsv => rgb_to_hsv(v),
+        .Hwb => rgb_to_hwb(v),
+        .Lch => to_polar(Space.Lab.from_srgb(v)),
+        .Oklch => to_polar(Space.Oklab.from_srgb(v)),
+        .Lab => xyz_to_lab(LINEAR_TO_XYZ_D50.apply(linear)),
+        .Oklab => {
+            let lms = LINEAR_TO_LMS.apply(linear)
+            LMS_TO_OKLAB.apply(triple(std.f64.cbrt(lms.x), std.f64.cbrt(lms.y), std.f64.cbrt(lms.z)))
+        }
+        .SrgbLinear => linear,
+        .A98 => Curve.A98.encode(LINEAR_TO_A98.apply(linear)),
+        .DisplayP3 => Curve.Srgb.encode(LINEAR_TO_P3.apply(linear)),
+        .DisplayP3Linear => LINEAR_TO_P3.apply(linear),
+        .Prophoto => Curve.Prophoto.encode(D50_TO_PROPHOTO.apply(LINEAR_TO_XYZ_D50.apply(linear))),
+        .Rec2020 => Curve.Rec2020.encode(LINEAR_TO_REC2020.apply(linear)),
+        .XyzD50 => LINEAR_TO_XYZ_D50.apply(linear),
+        .XyzD65 => LINEAR_TO_XYZ_D65.apply(linear),
+    }
+}
+
+priv fn cube(v: f64) -> f64 { v * v * v }
+
+/// Lightness, chroma and hue in degrees, from lightness and two axes.
+priv fn to_polar(v: Triple) -> Triple {
+    let degrees = std.f64.atan2(v.z, v.y) * 180.0 / PI
+    triple(v.x, (v.y * v.y + v.z * v.z).sqrt(), std.f64.rem_euclid(degrees, 360.0))
+}
+
+priv fn from_polar(v: Triple) -> Triple {
+    let radians = v.z * PI / 180.0
+    triple(v.x, v.y * std.f64.cos(radians), v.y * std.f64.sin(radians))
+}
+
+priv const WHITE_X: f64 = 0.96422
+priv const WHITE_Z: f64 = 0.82521
+priv const LAB_DELTA: f64 = 0.20689655172413793
+
+priv fn lab_to_xyz(v: Triple) -> Triple {
+    let y = (v.x + 16.0) / 116.0
+    triple(WHITE_X * lab_light(y + v.y / 500.0), lab_light(y), WHITE_Z * lab_light(y - v.z / 200.0))
+}
+
+priv fn lab_light(t: f64) -> f64 {
+    if t > LAB_DELTA { cube(t) } else { (t - 16.0 / 116.0) * 3.0 * LAB_DELTA * LAB_DELTA }
+}
+
+priv fn xyz_to_lab(v: Triple) -> Triple {
+    let x = lab_signal(v.x / WHITE_X)
+    let y = lab_signal(v.y)
+    let z = lab_signal(v.z / WHITE_Z)
+    triple(116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z))
+}
+
+priv fn lab_signal(t: f64) -> f64 {
+    if t > cube(LAB_DELTA) { std.f64.cbrt(t) } else { t / (3.0 * LAB_DELTA * LAB_DELTA) + 4.0 / 29.0 }
+}
+
+priv fn hsl_to_rgb(v: Triple) -> Triple {
+    let hue = std.f64.rem_euclid(v.x, 360.0) / 30.0
+    let a = v.y * std.f64.min(v.z, 1.0 - v.z)
+    triple(hsl_channel(0.0 + hue, v.z, a), hsl_channel(8.0 + hue, v.z, a), hsl_channel(4.0 + hue, v.z, a))
+}
+
+priv fn hsl_channel(n: f64, l: f64, a: f64) -> f64 {
+    let k = std.f64.rem_euclid(n, 12.0)
+    l - a * std.f64.clamp(std.f64.min(k - 3.0, 9.0 - k), -1.0, 1.0)
+}
+
+priv fn hsv_to_rgb(v: Triple) -> Triple {
+    let hue = std.f64.rem_euclid(v.x, 360.0) / 60.0
+    triple(hsv_channel(5.0 + hue, v.y, v.z), hsv_channel(3.0 + hue, v.y, v.z), hsv_channel(1.0 + hue, v.y, v.z))
+}
+
+priv fn hsv_channel(n: f64, s: f64, v: f64) -> f64 {
+    let k = std.f64.rem_euclid(n, 6.0)
+    v - v * s * std.f64.clamp(std.f64.min(k, 4.0 - k), 0.0, 1.0)
+}
+
+priv fn hwb_to_rgb(v: Triple) -> Triple {
+    if v.y + v.z >= 1.0 {
+        let gray = v.y / (v.y + v.z)
+        return triple(gray, gray, gray)
+    }
+    let pure = hsl_to_rgb(triple(v.x, 1.0, 0.5))
+    let f = 1.0 - v.y - v.z
+    triple(pure.x * f + v.y, pure.y * f + v.y, pure.z * f + v.y)
+}
+
+priv fn highest(v: Triple) -> f64 { std.f64.max(v.x, std.f64.max(v.y, v.z)) }
+
+priv fn lowest(v: Triple) -> f64 { std.f64.min(v.x, std.f64.min(v.y, v.z)) }
+
+priv fn hue_of(v: Triple) -> f64 {
+    let top = highest(v)
+    let d = top - lowest(v)
+    if d == 0.0 { return 0.0 }
+    let sector = if top == v.x {
+        (v.y - v.z) / d
+    } else if top == v.y {
+        (v.z - v.x) / d + 2.0
+    } else {
+        (v.x - v.y) / d + 4.0
+    }
+    std.f64.rem_euclid(sector * 60.0, 360.0)
+}
+
+priv fn rgb_to_hsl(v: Triple) -> Triple {
+    let top = highest(v)
+    let l = (top + lowest(v)) / 2.0
+    let room = std.f64.min(l, 1.0 - l)
+    triple(hue_of(v), if top == lowest(v) || room == 0.0 { 0.0 } else { (top - l) / room }, l)
+}
+
+priv fn rgb_to_hsv(v: Triple) -> Triple {
+    let top = highest(v)
+    triple(hue_of(v), if top == 0.0 { 0.0 } else { (top - lowest(v)) / top }, top)
+}
+
+priv fn rgb_to_hwb(v: Triple) -> Triple { triple(hue_of(v), lowest(v), 1.0 - highest(v)) }

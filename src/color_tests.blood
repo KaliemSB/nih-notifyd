@@ -1,0 +1,54 @@
+namespace nih.notifyd
+
+priv fn rgba(r: u8, g: u8, b: u8, a: u8) -> Option<Rgba> { .Some(Rgba { r, g, b, a }) }
+
+test "colors are read from hex" {
+    assert parse_color("#fff") == rgba(255, 255, 255, 255)
+    assert parse_color("#1a2B3c") == rgba(0x1a, 0x2b, 0x3c, 255)
+    assert parse_color(" #1a2b3c80 ") == rgba(0x1a, 0x2b, 0x3c, 0x80)
+    for invalid in ["", "#ff", "#gggggg", "#1234567", "#ééé", "hsl(1 2)"] {
+        assert parse_color(invalid) == .None
+    }
+}
+
+test "colors are read in every shadcn format" {
+    assert parse_color("240 21.05% 14.90%") == rgba(0x1e, 0x1e, 0x2e, 255)
+    assert parse_color("hsl(240 21.05% 14.90%)") == rgba(0x1e, 0x1e, 0x2e, 255)
+    assert parse_color("oklch(0.205 0 0)") == rgba(0x17, 0x17, 0x17, 255)
+    assert parse_color("oklch(1 0 0 / 10%)") == rgba(255, 255, 255, 0x1a)
+    assert parse_color("rgb(0 0 0 / 50%)") == rgba(0, 0, 0, 0x80)
+    assert parse_color("red") == rgba(255, 0, 0, 255)
+}
+
+test "colors are read in the other CSS functions" {
+    assert parse_color("hwb(0 0% 0%)") == rgba(255, 0, 0, 255)
+    assert parse_color("hsv(120 100% 100%)") == rgba(0, 255, 0, 255)
+    assert parse_color("rgb(100%, 0%, 0%, 0.5)") == rgba(255, 0, 0, 0x80)
+    assert parse_color("hsl(0.5turn 100% 50%)") == rgba(0, 255, 255, 255)
+    assert parse_color("lab(100 0 0)") == rgba(255, 255, 255, 255)
+    assert parse_color("color(srgb 1 0 0)") == rgba(255, 0, 0, 255)
+    assert parse_color("color(srgb-linear 0 1 0 / 0.5)") == rgba(0, 255, 0, 0x80)
+    assert parse_color("transparent") == rgba(0, 0, 0, 0)
+    assert parse_color("color(nope 1 0 0)") == .None
+}
+
+test "relative colors are computed from their origin" {
+    assert parse_color("rgb(from red r g calc(b + 20))") == rgba(255, 0, 20, 255)
+    assert parse_color("hsl(from red calc(h + 120) s l / 0.5)") == rgba(0, 255, 0, 0x80)
+    assert parse_color("rgb(from gold calc((r + g + b) / 3) 127 127)") == rgba(157, 127, 127, 255)
+    assert parse_color("rgb(from nope r g b)") == .None
+    for space in ["hsl", "hwb", "hsv", "lab", "lch", "oklab", "oklch"] {
+        let names = match space {
+            "hsl" => "h s l",
+            "hwb" => "h w b",
+            "hsv" => "h s v",
+            "lab" | "oklab" => "l a b",
+            _ => "l c h",
+        }
+        assert parse_color("$space(from #bad455 $names)") == rgba(0xba, 0xd4, 0x55, 255)
+    }
+    for profile in ["srgb", "srgb-linear", "a98-rgb", "display-p3", "display-p3-linear", "prophoto-rgb", "rec2020"] {
+        assert parse_color("color(from #bad455 $profile r g b)") == rgba(0xba, 0xd4, 0x55, 255)
+    }
+    assert parse_color("color(from #bad455 xyz x y z)") == rgba(0xba, 0xd4, 0x55, 255)
+}

@@ -1,0 +1,335 @@
+namespace nih.notifyd
+
+priv const NOTIFICATIONS: str = "org.freedesktop.Notifications"
+pub const CONTROL: str = "org.nihnotifyd.Control1"
+pub const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+priv const PEER: str = "org.freedesktop.DBus.Peer"
+priv const INTROSPECTABLE: str = "org.freedesktop.DBus.Introspectable"
+
+/// What a notification's sender may find in `GetCapabilities`.
+priv const CAPABILITIES: [str; 6] = ["actions", "body", "body-markup", "body-hyperlinks", "body-images", "icon-static"]
+
+/// The figures of [[State]] as the control interface names them.
+priv const FIGURES: [str; 5] = ["Paused", "PauseLevel", "DisplayedLength", "WaitingLength", "HistoryLength"]
+
+priv struct Method {
+    interface: str
+    name: str
+    /// The signature of its arguments.
+    takes: str
+}
+
+priv const METHODS: [Method; 21] = [
+    Method { interface: NOTIFICATIONS, name: "Notify", takes: "susssasa{sv}i" },
+    Method { interface: NOTIFICATIONS, name: "CloseNotification", takes: "u" },
+    Method { interface: NOTIFICATIONS, name: "GetCapabilities", takes: "" },
+    Method { interface: NOTIFICATIONS, name: "GetServerInformation", takes: "" },
+    Method { interface: CONTROL, name: "CloseLast", takes: "" },
+    Method { interface: CONTROL, name: "CloseAll", takes: "" },
+    Method { interface: CONTROL, name: "Action", takes: "us" },
+    Method { interface: CONTROL, name: "HistoryPop", takes: "u" },
+    Method { interface: CONTROL, name: "HistoryRemove", takes: "u" },
+    Method { interface: CONTROL, name: "HistoryClear", takes: "" },
+    Method { interface: CONTROL, name: "HistoryList", takes: "" },
+    Method { interface: CONTROL, name: "RuleEnable", takes: "su" },
+    Method { interface: CONTROL, name: "RuleList", takes: "" },
+    Method { interface: CONTROL, name: "ConfigReload", takes: "" },
+    Method { interface: CONTROL, name: "Ping", takes: "" },
+    Method { interface: PROPERTIES, name: "Get", takes: "ss" },
+    Method { interface: PROPERTIES, name: "Set", takes: "ssv" },
+    Method { interface: PROPERTIES, name: "GetAll", takes: "s" },
+    Method { interface: PEER, name: "Ping", takes: "" },
+    Method { interface: PEER, name: "GetMachineId", takes: "" },
+    Method { interface: INTROSPECTABLE, name: "Introspect", takes: "" },
+]
+
+/// The error a call is refused with, and why.
+priv struct Refusal {
+    name: str
+    why: str
+}
+
+/// What the bus asks of the daemon.
+pub enum BusRequest {
+    Notify { id: u32, request: Request }
+    Close { id: u32 }
+    /// Something the caller waits for: [[Bus.answered]] tells it what came of it.
+    Control { control: Control }
+}
+
+/// The method a call means, if its path, interface, name and arguments are right.
+priv fn method_of(path: str, interface: str, name: str, given: str) -> Method fails { Refusal } {
+    let above = child_of(path) is .Some(_)
+    if path != PATH && !above { fail Refusal { name: "UnknownObject", why: "there is nothing at ${quoted(path)}" } }
+    let known = interface == ""
+    for method in METHODS {
+        if above && method.interface != INTROSPECTABLE && method.interface != PEER { continue }
+        if interface != "" && method.interface != interface { continue }
+        known = true
+        if method.name != name { continue }
+        if given != method.takes {
+            fail Refusal { name: "InvalidArgs", why: "$name takes ${quoted(method.takes)}, not ${quoted(given)}" }
+        }
+        return Method { interface: method.interface.clone(), name: name.clone(), takes: given.clone() }
+    }
+    if !known { fail Refusal { name: "UnknownInterface", why: "there is no interface ${quoted(interface)} here" } }
+    fail Refusal { name: "UnknownMethod", why: "there is no method ${quoted(name)}" }
+}
+
+/// Answer a call at once, or say what it asks of the daemon.
+pub fn Bus.handle(mut bus: Bus, call: u64) -> Option<BusRequest> needs { Dbus, std.Unsafe } fails { Refusal } {
+    let path = c_text(Dbus.path(call))
+    let method = method_of(path, c_text(Dbus.interface(call)), c_text(Dbus.member(call)), c_text(Dbus.signature(call)))?
+    let at = no_iter()
+    let _ = Dbus.read(call, mut at)
+    if method.interface == CONTROL && method.name != "Ping" { return .Some(.Control { control: take_control(method.name, mut at)? }) }
+    if method.name == "Set" { return .Some(.Control { control: take_setting(mut at)? }) }
+
+    if method.name == "Get" || method.name == "GetAll" {
+        let interface = take_text(mut at)
+        let name: Option<str> = if method.name == "Get" { .Some(take_text(mut at)) } else { .None }
+        check_readable(interface, name)?
+        let reply = Dbus.answer(call)
+        let out = no_iter()
+        Dbus.write(reply, mut out)
+        if name is .Some(figure) { put_figure(mut out, bus.state, figure) } else { put_figures(mut out, bus.state, interface) }
+        bus.reply(call, reply)
+        return .None
+    }
+
+    let reply = Dbus.answer(call)
+    let out = no_iter()
+    Dbus.write(reply, mut out)
+    let request: Option<BusRequest> = .None
+    match method.name {
+        "Notify" => {
+            let app_name = take_text(mut at)
+            let replaces = take_u32(mut at)
+            let id = if replaces != 0 { replaces } else { bus.new_id() }
+            put_u32(mut out, id)
+            request = .Some(.Notify { id, request: take_request(mut at, app_name) })
+        }
+        "CloseNotification" => { request = .Some(.Close { id: take_u32(mut at) }) }
+        "GetCapabilities" => put_texts(mut out, CAPABILITIES),
+        "GetServerInformation" => {
+            for text in ["nih-notifyd", "nih-notifyd", VERSION, "1.2"] { put_text(mut out, text) }
+        }
+        "Introspect" => put_text(mut out, introspection(path)),
+        "GetMachineId" => put_text(mut out, machine_id()),
+        _ => {}
+    }
+    bus.reply(call, reply)
+    request
+}
+
+priv fn take_control(name: str, mut at: BusIter) -> Control needs { Dbus, std.Unsafe } fails { Refusal } {
+    match name {
+        "CloseLast" => .CloseLast,
+        "CloseAll" => .CloseAll,
+        "Action" => {
+            let id = take_u32(mut at)
+            let key = take_text(mut at)
+            .Action { id, key: if key == "" { "default" } else { key } }
+        }
+        "HistoryPop" => .HistoryPop { id: take_u32(mut at) },
+        "HistoryRemove" => .HistoryRemove { id: take_u32(mut at) },
+        "HistoryClear" => .HistoryClear,
+        "HistoryList" => .HistoryList,
+        "RuleEnable" => {
+            let rule = take_text(mut at)
+            let enabled: Option<bool> = match take_u32(mut at) {
+                0 => .Some(false),
+                1 => .Some(true),
+                2 => .None,
+                _ => fail Refusal { name: "InvalidArgs", why: "state must be 0, 1 or 2" },
+            }
+            .RuleEnable { name: rule, enabled }
+        }
+        "RuleList" => .RuleList,
+        _ => .Reload,
+    }
+}
+
+/// The arguments of `Set`. Only the pausing can be set.
+priv fn take_setting(mut at: BusIter) -> Control needs { Dbus, std.Unsafe } fails { Refusal } {
+    let interface = take_text(mut at)
+    let name = take_text(mut at)
+    check_readable(interface, .Some(name.clone()))?
+    let kind: i32 = match name {
+        "Paused" => 'b',
+        "PauseLevel" => 'u',
+        _ => fail Refusal { name: "PropertyReadOnly", why: "$name cannot be set" },
+    }
+    let boxed = no_iter()
+    Dbus.enter(mut at, mut boxed)
+    if Dbus.arg_kind(mut boxed) != kind { fail Refusal { name: "InvalidArgs", why: "that is not a value for $name" } }
+    let value = take_u32(mut boxed)
+    if name == "Paused" { return .SetPauseLevel { level: if value != 0 { PAUSED } else { 0 } } }
+    .SetPauseLevel { level: value }
+}
+
+priv fn check_readable(interface: str, name: Option<str>) fails { Refusal } {
+    let known = false
+    for method in METHODS { known = known || method.interface == interface }
+    if !known { fail Refusal { name: "UnknownInterface", why: "there is no interface ${quoted(interface)} here" } }
+    let .Some(figure) = name else { return }
+    if interface != CONTROL || !is_figure(figure) {
+        fail Refusal { name: "UnknownProperty", why: "there is no property ${quoted(figure)}" }
+    }
+}
+
+priv fn is_figure(name: str) -> bool {
+    for figure in FIGURES {
+        if figure == name { return true }
+    }
+    false
+}
+
+priv fn put_figure(mut at: BusIter, state: State, name: str) needs { Dbus } {
+    match name {
+        "Paused" => put_boxed(mut at, 'b', if state.pause_level > 0 { 1 } else { 0 }),
+        "PauseLevel" => put_boxed(mut at, 'u', state.pause_level),
+        "DisplayedLength" => put_boxed(mut at, 'u', state.displayed),
+        "WaitingLength" => put_boxed(mut at, 'u', state.waiting),
+        _ => put_boxed(mut at, 'u', state.history),
+    }
+}
+
+priv fn put_figures(mut at: BusIter, state: State, interface: str) needs { Dbus } {
+    let names: [str] = if interface == CONTROL { FIGURES } else { [] }
+    put_named(mut at, state, names)
+}
+
+/// The named figures as a dictionary.
+priv fn put_named(mut at: BusIter, state: State, names: [str]) needs { Dbus } {
+    let list = no_iter()
+    let _ = Dbus.open(mut at, 'a', c"{sv}", mut list)
+    for name in names {
+        let entry = no_iter()
+        let _ = Dbus.open_group(mut list, 'e', 0, mut entry)
+        put_text(mut entry, name)
+        put_figure(mut entry, state, name)
+        let _ = Dbus.close(mut list, mut entry)
+    }
+    let _ = Dbus.close(mut at, mut list)
+}
+
+/// Tell the caller of the last [[BusRequest.Control]] what came of it.
+pub fn Bus.answered(mut bus: Bus, answer: Answer) needs { Dbus } {
+    let call = bus.asking
+    if call == 0 { return }
+    bus.asking = 0
+    if answer is .Failed { why } {
+        bus.refuse(call, "Failed", why)
+    } else {
+        let reply = Dbus.answer(call)
+        let out = no_iter()
+        Dbus.write(reply, mut out)
+        put_answer(mut out, answer)
+        bus.reply(call, reply)
+    }
+    Dbus.unref(call)
+}
+
+priv fn put_answer(mut at: BusIter, answer: Answer) needs { Dbus } {
+    let list = no_iter()
+    match answer {
+        .Done | .Failed { .. } => {}
+        .RuleSet { enabled } => put_flag(mut at, enabled),
+        .History { entries } => {
+            let _ = Dbus.open(mut at, 'a', c"(ussssx)", mut list)
+            for past in entries {
+                let entry = no_iter()
+                let _ = Dbus.open_group(mut list, 'r', 0, mut entry)
+                put_u32(mut entry, past.id)
+                put_text(mut entry, past.app_name)
+                put_text(mut entry, past.summary)
+                put_text(mut entry, past.body)
+                put_text(mut entry, past.urgency)
+                put_i64(mut entry, past.received)
+                let _ = Dbus.close(mut list, mut entry)
+            }
+            let _ = Dbus.close(mut at, mut list)
+        }
+        .Rules { rules } => {
+            let _ = Dbus.open(mut at, 'a', c"(sb)", mut list)
+            for rule in rules {
+                let entry = no_iter()
+                let _ = Dbus.open_group(mut list, 'r', 0, mut entry)
+                put_text(mut entry, rule.name)
+                put_flag(mut entry, rule.enabled)
+                let _ = Dbus.close(mut list, mut entry)
+            }
+            let _ = Dbus.close(mut at, mut list)
+        }
+    }
+}
+
+/// Make the current figures readable from outside, and announce what changed.
+pub fn Bus.publish(mut bus: Bus, state: State) needs { Dbus } {
+    let old = bus.state
+    bus.state = state
+    if state.pause_level != old.pause_level {
+        for name in ["Paused", "PauseLevel"] { bus.changed(name) }
+    }
+    if (State { pause_level: old.pause_level, ..state }) != old {
+        for name in ["DisplayedLength", "WaitingLength", "HistoryLength"] { bus.changed(name) }
+    }
+}
+
+priv fn Bus.changed(bus: Bus, name: str) needs { Dbus } {
+    if bus.is_demo() { return }
+    let message = Dbus.signal(OBJECT, c"org.freedesktop.DBus.Properties", c"PropertiesChanged")
+    let out = no_iter()
+    Dbus.write(message, mut out)
+    put_text(mut out, CONTROL)
+    put_named(mut out, bus.state, [name.clone()])
+    put_texts(mut out, [])
+    bus.emit(message)
+}
+
+pub fn Bus.closed(bus: Bus, id: u32, reason: CloseReason) needs { Dbus, std.sys.Stdio } {
+    if bus.is_demo() {
+        say("closed: id=$id reason=${reason.name()}")
+        return
+    }
+    let message = Dbus.signal(OBJECT, c"org.freedesktop.Notifications", c"NotificationClosed")
+    let out = no_iter()
+    Dbus.write(message, mut out)
+    put_u32(mut out, id)
+    put_u32(mut out, reason.code())
+    bus.emit(message)
+}
+
+pub fn Bus.action_invoked(bus: Bus, id: u32, key: str) needs { Dbus, std.sys.Stdio } {
+    if bus.is_demo() {
+        say("action: id=$id key=$key")
+        return
+    }
+    let message = Dbus.signal(OBJECT, c"org.freedesktop.Notifications", c"ActionInvoked")
+    let out = no_iter()
+    Dbus.write(message, mut out)
+    put_u32(mut out, id)
+    put_text(mut out, key)
+    bus.emit(message)
+}
+
+pub fn Bus.history_removed(bus: Bus, id: u32) needs { Dbus } {
+    if bus.is_demo() { return }
+    let message = Dbus.signal(OBJECT, c"org.nihnotifyd.Control1", c"HistoryRemoved")
+    let out = no_iter()
+    Dbus.write(message, mut out)
+    put_u32(mut out, id)
+    bus.emit(message)
+}
+
+pub fn Bus.history_cleared(bus: Bus) needs { Dbus } {
+    if !bus.is_demo() { bus.emit(Dbus.signal(OBJECT, c"org.nihnotifyd.Control1", c"HistoryCleared")) }
+}
+
+pub fn Bus.config_reloaded(bus: Bus) needs { Dbus } {
+    if !bus.is_demo() { bus.emit(Dbus.signal(OBJECT, c"org.nihnotifyd.Control1", c"ConfigReloaded")) }
+}
+
+/// One line on standard output; nobody reading it is no reason to stop.
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }

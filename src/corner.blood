@@ -1,0 +1,26 @@
+namespace nih.notifyd
+
+/// Where the stack is anchored. Toasts appear at this corner's side edge, and are swiped away toward the two edges that meet there.
+@derive(Copy, Eq, std.Show)
+pub enum Corner {
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+}
+
+pub const CORNER_NAMES: str = "top-left, top-right, bottom-left, bottom-right"
+
+pub fn Corner.parse(name: str) -> Option<Corner> {
+    match lower(name.trim()) {
+        "top-left" => .Some(.TopLeft),
+        "top-right" => .Some(.TopRight),
+        "bottom-left" => .Some(.BottomLeft),
+        "bottom-right" => .Some(.BottomRight),
+        _ => .None,
+    }
+}
+
+pub fn Corner.is_left(corner: Corner) -> bool { corner is .TopLeft | .BottomLeft }
+
+pub fn Corner.is_bottom(corner: Corner) -> bool { corner is .BottomLeft | .BottomRight }

@@ -1,0 +1,281 @@
+/// `nih-notifyctl`: control a running nih-notifyd from the command line or a key binding.
+namespace nih.notifyctl
+
+priv const USAGE: str = "Usage: nih-notifyctl COMMAND
+
+Notifications on screen:
+  close                     Close the newest notification
+  close-all                 Close every notification
+  action [ID] [KEY]         Invoke an action: of the newest notification unless an ID
+                            is given, the default action unless a KEY is given
+
+History:
+  history                   List closed notifications, most recent first
+  history-pop [ID]          Show a notification again: the most recent, or the one given
+  history-rm ID             Forget one notification
+  history-clear             Forget all of them
+
+Pausing:
+  is-paused                 Print true or false
+  set-paused true|false|toggle
+  pause-level [LEVEL]       Print the pause level, or set it (0 to 100)
+
+Rules and configuration:
+  rules                     List the rules and whether each is enabled
+  rule NAME enable|disable|toggle
+  reload                    Read the configuration file again
+
+Other:
+  count [displayed|waiting|history]
+                            Print how many notifications are in each state, or in one
+  help                      Print this help
+"
+
+/// How long a reply may take, in milliseconds.
+priv const PATIENCE: i32 = 25000
+
+priv bundle Tool = { nih.notifyd.Dbus, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.Unsafe }
+
+/// What a command prints, or why it failed.
+priv struct Failure { msg: str }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.Unsafe } {
+        provide { nih.notifyd.Dbus } {
+            let text = run() catch {
+                Failure { msg } => {
+                    std.sys.Stdio.eprintln("nih-notifyctl: $msg")
+                    return 1
+                }
+            }
+            std.sys.Stdio.write_out(text) catch { _ => return 1 }
+            0
+        }
+    }
+}
+
+priv fn run() -> str needs { Tool } fails { Failure } {
+    let words: Vec<str> = []
+    while std.sys.Env.arg(words.len()) is .Some(word) { words.push(word) }
+    if words.len() == 0 { return USAGE }
+    let command = words[0].clone()
+    let given = words.len() - 1
+    if given == 0 && (command == "help" || command == "-h" || command == "--help") { return USAGE }
+    let first = if given > 0 { words[1].clone() } else { "" }
+    let second = if given > 1 { words[2].clone() } else { "" }
+    let limits = arguments_of(command)
+    if given < limits.0 || given > limits.1 { fail unknown(words) }
+    let bus = nih.notifyd.connect() catch { nih.notifyd.Mistake { msg } => fail Failure { msg: "no session bus: $msg" } }
+
+    match command {
+        "close" => simple(bus, "CloseLast")?,
+        "close-all" => simple(bus, "CloseAll")?,
+        "action" => {
+            let call = control_call("Action")
+            put_number(mut call, if given > 0 { id_of(first)? } else { 0 })
+            nih.notifyd.put_text(mut call.at, second)
+            let _ = ask(bus, call)?
+            ""
+        }
+        "history" => history(bus)?,
+        "history-pop" => about(bus, "HistoryPop", if given > 0 { id_of(first)? } else { 0 })?,
+        "history-rm" => about(bus, "HistoryRemove", id_of(first)?)?,
+        "history-clear" => simple(bus, "HistoryClear")?,
+        "is-paused" => "${is_paused(bus)?}\n",
+        "set-paused" => {
+            let paused = match first {
+                "true" => true,
+                "false" => false,
+                "toggle" => !is_paused(bus)?,
+                _ => fail Failure { msg: "expected true, false or toggle, not ${nih.notifyd.quoted(first)}" },
+            }
+            set(bus, "Paused", 'b', if paused { 1 } else { 0 })?
+        }
+        "pause-level" => {
+            if given == 0 { return "${figure(bus, "PauseLevel")?}\n" }
+            set(bus, "PauseLevel", 'u', level_of(first)?)?
+        }
+        "rules" => rules(bus)?,
+        "rule" => {
+            let state: u32 = match second {
+                "disable" => 0,
+                "enable" => 1,
+                "toggle" => 2,
+                _ => fail Failure { msg: "expected enable, disable or toggle, not ${nih.notifyd.quoted(second)}" },
+            }
+            let call = control_call("RuleEnable")
+            nih.notifyd.put_text(mut call.at, first)
+            put_number(mut call, state)
+            let reply = ask(bus, call)?
+            "${state_name(nih.notifyd.take_u32(mut reply) != 0)}\n"
+        }
+        "reload" => simple(bus, "ConfigReload")?,
+        _ => counts(bus, first)?,
+    }
+}
+
+/// The fewest and most arguments a command takes; none at all fit an unknown one.
+priv fn arguments_of(command: str) -> (u64, u64) {
+    match command {
+        "close" | "close-all" | "history" | "history-clear" | "is-paused" | "rules" | "reload" => (0, 0),
+        "action" => (0, 2),
+        "history-pop" | "pause-level" | "count" => (0, 1),
+        "history-rm" | "set-paused" => (1, 1),
+        "rule" => (2, 2),
+        _ => (1, 0),
+    }
+}
+
+priv fn unknown(words: Vec<str>) -> Failure {
+    let line = ""
+    for word in words { line = if line == "" { word.clone() } else { "$line $word" } }
+    Failure { msg: "unknown command: $line\n\n${USAGE.trim_end()}" }
+}
+
+priv fn id_of(text: str) -> u32 fails { Failure } {
+    std.num.parse_u32(text) catch { _ => fail Failure { msg: "${nih.notifyd.quoted(text)} is not a notification id" } }
+}
+
+priv fn level_of(text: str) -> u32 fails { Failure } {
+    let level = std.num.parse_u32(text) ?? 101
+    if level > 100 { fail Failure { msg: "expected a level from 0 to 100, not ${nih.notifyd.quoted(text)}" } }
+    level
+}
+
+priv struct Call {
+    message: u64
+    at: nih.notifyd.BusIter
+}
+
+priv fn call_to(interface: std.ffi.CStr, name: str) -> Call needs { nih.notifyd.Dbus } {
+    let at = nih.notifyd.no_iter()
+    provide { std.mem.Arena } {
+        let member = nih.notifyd.c_string(name)
+        let message = nih.notifyd.Dbus.method(c"org.freedesktop.Notifications", nih.notifyd.OBJECT, interface, member)
+        nih.notifyd.Dbus.write(message, mut at)
+        Call { message, at }
+    }
+}
+
+priv fn control_call(name: str) -> Call needs { nih.notifyd.Dbus } { call_to(c"org.nihnotifyd.Control1", name) }
+
+priv fn property_call(name: str, property: str) -> Call needs { nih.notifyd.Dbus } {
+    let call = call_to(c"org.freedesktop.DBus.Properties", name)
+    nih.notifyd.put_text(mut call.at, nih.notifyd.CONTROL)
+    nih.notifyd.put_text(mut call.at, property)
+    call
+}
+
+priv fn put_number(mut call: Call, value: u32) needs { nih.notifyd.Dbus } { nih.notifyd.put_u32(mut call.at, value) }
+
+/// Send a call and wait for what it returns.
+priv fn ask(bus: u64, call: Call) -> nih.notifyd.BusIter needs { nih.notifyd.Dbus, std.Unsafe } fails { Failure } {
+    let error = nih.notifyd.no_error()
+    let reply = nih.notifyd.Dbus.ask(bus, call.message, PATIENCE, mut error)
+    if reply == 0 { fail Failure { msg: explained(nih.notifyd.c_text(error.name), nih.notifyd.c_text(error.message)) } }
+    let at = nih.notifyd.no_iter()
+    let _ = nih.notifyd.Dbus.read(reply, mut at)
+    at
+}
+
+/// A failed call in words a person can act on.
+priv fn explained(name: str, message: str) -> str {
+    match name {
+        "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner" => "no notification daemon is running",
+        "org.freedesktop.DBus.Error.UnknownInterface"
+        | "org.freedesktop.DBus.Error.UnknownMethod"
+        | "org.freedesktop.DBus.Error.UnknownProperty" => "the notification daemon running is not nih-notifyd",
+        _ => if message == "" { name.clone() } else { message.clone() },
+    }
+}
+
+/// A call without arguments whose result says nothing.
+priv fn simple(bus: u64, name: str) -> str needs { nih.notifyd.Dbus, std.Unsafe } fails { Failure } {
+    let _ = ask(bus, control_call(name))?
+    ""
+}
+
+/// A call about one notification.
+priv fn about(bus: u64, name: str, id: u32) -> str needs { nih.notifyd.Dbus, std.Unsafe } fails { Failure } {
+    let call = control_call(name)
+    put_number(mut call, id)
+    let _ = ask(bus, call)?
+    ""
+}
+
+priv fn figure(bus: u64, name: str) -> u32 needs { nih.notifyd.Dbus, std.Unsafe } fails { Failure } {
+    let reply = ask(bus, property_call("Get", name))?
+    let boxed = nih.notifyd.no_iter()
+    nih.notifyd.Dbus.enter(mut reply, mut boxed)
+    nih.notifyd.take_u32(mut boxed)
+}
+
+priv fn is_paused(bus: u64) -> bool needs { nih.notifyd.Dbus, std.Unsafe } fails { Failure } { figure(bus, "Paused")? != 0 }
+
+priv fn set(bus: u64, name: str, kind: i32, value: u32) -> str needs { nih.notifyd.Dbus, std.Unsafe } fails { Failure } {
+    let call = property_call("Set", name)
+    nih.notifyd.put_boxed(mut call.at, kind, value)
+    let _ = ask(bus, call)?
+    ""
+}
+
+priv fn counts(bus: u64, which: str) -> str needs { nih.notifyd.Dbus, std.Unsafe } fails { Failure } {
+    match which {
+        "" => {
+            let displayed = figure(bus, "DisplayedLength")?
+            let waiting = figure(bus, "WaitingLength")?
+            let history = figure(bus, "HistoryLength")?
+            "displayed\t$displayed\nwaiting\t$waiting\nhistory\t$history\n"
+        }
+        "displayed" => "${figure(bus, "DisplayedLength")?}\n",
+        "waiting" => "${figure(bus, "WaitingLength")?}\n",
+        "history" => "${figure(bus, "HistoryLength")?}\n",
+        _ => fail Failure { msg: "expected displayed, waiting or history, not ${nih.notifyd.quoted(which)}" },
+    }
+}
+
+priv fn state_name(enabled: bool) -> str { if enabled { "enabled" } else { "disabled" } }
+
+priv fn rules(bus: u64) -> str needs { nih.notifyd.Dbus, std.Unsafe } fails { Failure } {
+    let reply = ask(bus, control_call("RuleList"))?
+    let list = nih.notifyd.no_iter()
+    nih.notifyd.Dbus.enter(mut reply, mut list)
+    let out = ""
+    while nih.notifyd.Dbus.arg_kind(mut list) == 'r' {
+        let rule = nih.notifyd.no_iter()
+        nih.notifyd.Dbus.enter(mut list, mut rule)
+        let name = nih.notifyd.take_text(mut rule)
+        out = "$out${state_name(nih.notifyd.take_u32(mut rule) != 0)}\t$name\n"
+        let _ = nih.notifyd.Dbus.step(mut list)
+    }
+    out
+}
+
+priv fn history(bus: u64) -> str needs { Tool } fails { Failure } {
+    let reply = ask(bus, control_call("HistoryList"))?
+    let list = nih.notifyd.no_iter()
+    nih.notifyd.Dbus.enter(mut reply, mut list)
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let out = std.bytes.Bytes.new()
+    while nih.notifyd.Dbus.arg_kind(mut list) == 'r' {
+        let past = nih.notifyd.no_iter()
+        nih.notifyd.Dbus.enter(mut list, mut past)
+        let id = nih.notifyd.take_u32(mut past)
+        let app_name = nih.notifyd.take_text(mut past)
+        let summary = nih.notifyd.take_text(mut past)
+        let body = nih.notifyd.take_text(mut past).replace("\n", " ")
+        let urgency = nih.notifyd.take_text(mut past)
+        let received = nih.notifyd.take_basic(mut past).to_i64()
+        out.push_str("$id\t${age(now - received)}\t$urgency\t$app_name\t$summary\t$body\n")
+        let _ = nih.notifyd.Dbus.step(mut list)
+    }
+    out.into_str_lossy()
+}
+
+/// How long ago something was, in the largest unit that fits.
+priv fn age(seconds: i64) -> str {
+    if seconds < 60 { return "${std.num.max(seconds, 0)}s ago" }
+    if seconds < 3600 { return "${seconds / 60}m ago" }
+    if seconds < 86400 { return "${seconds / 3600}h ago" }
+    "${seconds / 86400}d ago"
+}

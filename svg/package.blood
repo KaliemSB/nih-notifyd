@@ -1,0 +1,7 @@
+/// `svg`: Blood 0.0.19's SVG renderer, extended with radial gradients, clip paths, masks, patterns, embedded pictures and filters.
+Package {
+    name: "svg"
+    deps: [Dep { name: "color", source: .Blood }, Dep { name: "image", source: .Blood }, Dep { name: "xml", source: .Blood }]
+    src: "."
+    caps: []
+}

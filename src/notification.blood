@@ -1,0 +1,464 @@
+namespace nih.notifyd
+
+/// Auto-dismiss delay when neither the sender nor the configuration gives one.
+pub const DEFAULT_TIMEOUT: Delay = Delay.After { ns: 5000000000 }
+/// Vendor hint selecting a status icon: `success`, `info`, `warning`, `error` or `loading`.
+priv const KIND_HINT: str = "x-nih-notifyd-type"
+/// Largest accepted side of an `image-data` image, in pixels.
+priv const MAX_IMAGE_SIDE: i32 = 4096
+
+@derive(Copy, Eq, std.Show)
+pub enum Urgency {
+    Low
+    Normal
+    Critical
+}
+
+pub fn Urgency.name(urgency: Urgency) -> str {
+    match urgency {
+        .Low => "low",
+        .Normal => "normal",
+        .Critical => "critical",
+    }
+}
+
+pub fn Urgency.parse(name: str) -> Option<Urgency> {
+    match lower(name.trim()) {
+        "low" => .Some(.Low),
+        "normal" => .Some(.Normal),
+        "critical" => .Some(.Critical),
+        _ => .None,
+    }
+}
+
+/// What happens to a notification while the focused window is fullscreen, as in dunst.
+@derive(Copy, Eq, std.Show)
+pub enum Fullscreen {
+    /// Shown as usual, on top of the fullscreen window.
+    Show
+    /// Held back until the window leaves fullscreen; a toast already shown stays.
+    Delay
+    /// Held back, and a toast already shown is taken off the screen until then too.
+    Pushback
+}
+
+pub fn Fullscreen.parse(name: str) -> Option<Fullscreen> {
+    match lower(name.trim()) {
+        "show" => .Some(.Show),
+        "delay" => .Some(.Delay),
+        "pushback" => .Some(.Pushback),
+        _ => .None,
+    }
+}
+
+/// Status icon shown next to the text, as in the shadcn toast `type` option.
+@derive(Copy, Eq, std.Show)
+pub enum Kind {
+    Success
+    Info
+    Warning
+    Error
+    Loading
+}
+
+pub fn Kind.parse(name: str) -> Option<Kind> {
+    match name {
+        "success" => .Some(.Success),
+        "info" => .Some(.Info),
+        "warning" => .Some(.Warning),
+        "error" => .Some(.Error),
+        "loading" => .Some(.Loading),
+        _ => .None,
+    }
+}
+
+/// Derive a status from the category first, since it is more specific, then from the urgency.
+priv fn Kind.infer(category: Option<str>, urgency: Urgency) -> Option<Kind> {
+    if category is .Some(name) {
+        match name {
+            "transfer.complete" => return .Some(.Success),
+            "transfer" => return .Some(.Loading),
+            "network.disconnected" | "device.removed" => return .Some(.Warning),
+            _ => if name.ends_with(".error") { return .Some(.Error) },
+        }
+    }
+    match urgency {
+        .Low => .Some(.Info),
+        .Critical => .Some(.Error),
+        .Normal => .None,
+    }
+}
+
+/// Picture attached to a notification: a contact's avatar, album art, an app icon.
+@derive(Eq, std.Show)
+pub enum Image {
+    /// Raw pixels sent inline, converted to tightly packed BGRA.
+    Pixels { width: u64, height: u64, bgra: Vec<u8> }
+    File { path: str }
+}
+
+@derive(Eq, std.Show)
+pub struct Action {
+    pub key: str
+    pub label: str
+}
+
+/// Pixels as the `image-data` hint carries them.
+@derive(Eq, std.Show)
+pub struct RawImage {
+    pub width: i32
+    pub height: i32
+    pub rowstride: i32
+    pub bits_per_sample: i32
+    pub channels: i32
+    pub data: Vec<u8>
+}
+
+/// The value of a hint. Types no hint of ours has are left out when a call is read.
+@derive(Eq, std.Show)
+pub enum HintValue {
+    Byte { v: u8 }
+    Flag { v: bool }
+    Signed { v: i32 }
+    Unsigned { v: u32 }
+    Text { v: str }
+    Picture { v: RawImage }
+}
+
+@derive(Eq, std.Show)
+pub struct Hint {
+    pub name: str
+    pub value: HintValue
+}
+
+/// The arguments of `org.freedesktop.Notifications.Notify`, as sent.
+pub struct Request {
+    pub app_name: str
+    pub app_icon: str
+    pub summary: str
+    pub body: str
+    pub actions: Vec<str>
+    pub hints: Vec<Hint>
+    pub expire_timeout: i32
+}
+
+/// A notification as sent, with the hints that matter picked out. Rules match and modify this.
+pub struct Incoming {
+    pub id: u32
+    pub app_name: str
+    /// Icon name, file path or `file://` URI.
+    pub app_icon: str
+    /// Plain text.
+    pub summary: str
+    /// May carry markup.
+    pub body: str
+    pub actions: Vec<Action>
+    /// Whether the sender offers a `default` action, invoked by clicking the toast.
+    pub default_action: bool
+    pub urgency: Urgency
+    pub category: Option<str>
+    pub desktop_entry: Option<str>
+    pub stack_tag: Option<str>
+    pub transient: bool
+    /// Percentage from the `value` hint.
+    pub progress: Option<u8>
+    pub kind_hint: Option<Kind>
+    /// From the `image-data` hint; shown in preference to everything else.
+    pub pixels: Option<Image>
+    /// From the `image-path` hint; shown in preference to `app_icon`.
+    pub image_path: Option<str>
+    /// From the deprecated `icon_data` hint; shown when nothing else is.
+    pub legacy_icon: Option<Image>
+    /// Milliseconds; 0 for never, negative to let the server decide.
+    pub expire_timeout: i32
+    /// Nanoseconds since 1970.
+    pub received: i64
+}
+
+priv fn find_hint(hints: Vec<Hint>, name: str) -> Option<HintValue> {
+    for hint in hints {
+        if hint.name == name { return .Some(hint.value.clone()) }
+    }
+    .None
+}
+
+priv fn text_hint(hints: Vec<Hint>, name: str) -> Option<str> {
+    if find_hint(hints, name) is .Some(.Text(v)) { .Some(v.clone()) } else { .None }
+}
+
+priv fn pixel_hint(hints: Vec<Hint>, name: str) -> Option<Image> {
+    if find_hint(hints, name) is .Some(.Picture(v)) { decode_pixels(v) } else { .None }
+}
+
+/// The hints that dunst and notify-osd scripts for volume and brightness name a stack tag with.
+priv fn stack_tag_hint(hints: Vec<Hint>) -> Option<str> {
+    for name in ["x-dunst-stack-tag", "x-canonical-private-synchronous", "private-synchronous", "synchronous"] {
+        if text_hint(hints, name) is .Some(tag) { return if tag.len() > 0 { .Some(tag.clone()) } else { .None } }
+    }
+    .None
+}
+
+priv fn urgency_hint(hints: Vec<Hint>) -> Urgency {
+    match find_hint(hints, "urgency") {
+        .Some(.Byte(v)) => if v == 0 { .Low } else if v == 2 { .Critical } else { .Normal },
+        _ => .Normal,
+    }
+}
+
+/// Some senders give a flag as a number.
+priv fn transient_hint(hints: Vec<Hint>) -> bool {
+    match find_hint(hints, "transient") {
+        .Some(.Flag(v)) => v,
+        .Some(.Unsigned(v)) => v != 0,
+        _ => false,
+    }
+}
+
+/// Senders disagree on whether `value` is signed.
+priv fn progress_hint(hints: Vec<Hint>) -> Option<u8> {
+    match find_hint(hints, "value") {
+        .Some(.Signed(v)) => .Some(std.num.clamp(v, 0, 100).to_u8()),
+        .Some(.Unsigned(v)) => .Some(std.num.min(v, 100).to_u8()),
+        _ => .None,
+    }
+}
+
+priv fn or_else<T>(move first: Option<T>, move second: Option<T>) -> Option<T> {
+    if first is .Some(_) { move first } else { move second }
+}
+
+pub fn Incoming.from_request(id: u32, request: Request, received: i64) -> Incoming {
+    let hints = request.hints
+    let default_action = false
+    let buttons: Vec<Action> = []
+    let i: u64 = 0
+    while i + 1 < request.actions.len() {
+        if request.actions[i] == "default" {
+            default_action = true
+        } else {
+            buttons.push(Action { key: request.actions[i].clone(), label: request.actions[i + 1].clone() })
+        }
+        i += 2
+    }
+    let kind_name = text_hint(hints, KIND_HINT) ?? ""
+    Incoming {
+        id,
+        app_name: request.app_name.clone(),
+        app_icon: request.app_icon.clone(),
+        summary: strip_bidi_controls(request.summary),
+        body: strip_bidi_controls(request.body),
+        actions: buttons,
+        default_action,
+        urgency: urgency_hint(hints),
+        category: text_hint(hints, "category"),
+        desktop_entry: text_hint(hints, "desktop-entry"),
+        stack_tag: stack_tag_hint(hints),
+        transient: transient_hint(hints),
+        progress: progress_hint(hints),
+        kind_hint: Kind.parse(kind_name),
+        pixels: or_else(pixel_hint(hints, "image-data"), pixel_hint(hints, "image_data")),
+        image_path: or_else(text_hint(hints, "image-path"), text_hint(hints, "image_path")),
+        legacy_icon: pixel_hint(hints, "icon_data"),
+        expire_timeout: request.expire_timeout,
+        received,
+    }
+}
+
+/// A sending application and a tag. A notification replaces the one shown with the same pair.
+@derive(Eq, std.Show)
+pub struct StackTag {
+    pub app_name: str
+    pub tag: str
+}
+
+/// A notification ready to be shown, kept in history, or handed to a script.
+pub struct Notification {
+    pub id: u32
+    pub app_name: str
+    /// Icon name or path the sender or a rule gave, for scripts.
+    pub icon: str
+    pub urgency: Urgency
+    pub category: Option<str>
+    pub desktop_entry: Option<str>
+    pub summary: str
+    /// The text under the title, with its styled and clickable parts; may be empty.
+    pub body: RichText
+    pub actions: Vec<Action>
+    /// Whether clicking the toast itself invokes the `default` action.
+    pub default_action: bool
+    pub kind: Option<Kind>
+    pub image: Option<Image>
+    /// Percentage shown as a progress bar.
+    pub progress: Option<u8>
+    pub stack_tag: Option<StackTag>
+    pub timeout: Delay
+    /// Colors that replace the theme's for this notification.
+    pub colors: Colors
+    /// Transient notifications are not kept in history.
+    pub transient: bool
+    /// Never shown, only recorded.
+    pub skip_display: bool
+    pub history_ignore: bool
+    /// Shown while the pause level is at or below this.
+    pub override_pause_level: u32
+    pub fullscreen: Fullscreen
+    /// Program to run when the notification is shown.
+    pub script: Option<str>
+    /// Nanoseconds since 1970.
+    pub received: i64
+}
+
+priv fn timeout_of(n: Incoming, m: Modifiers, urgency: Urgency) -> Delay {
+    if m.override_timeout is .Some(forced) { return forced }
+    if n.expire_timeout == 0 { return .Never }
+    if n.expire_timeout > 0 { return .After(n.expire_timeout.to_u64() * 1000000) }
+    m.timeout ?? if urgency == .Critical { Delay.Never } else { DEFAULT_TIMEOUT }
+}
+
+/// Most bytes kept of a summary or body, far more than a toast has room for.
+priv const TEXT_KEPT: u64 = 16384
+
+/// Forget the end of texts too long to ever be seen, so that a few of them do not fill the memory.
+pub fn Notification.shorten(mut n: Notification) {
+    n.summary = n.summary[0..kept(n.summary)].clone()
+    n.body.remove(Range { start: kept(n.body.text), end: n.body.text.len() })
+}
+
+priv fn kept(text: str) -> u64 {
+    let end = std.num.min(text.len(), TEXT_KEPT)
+    while !text.is_char_boundary(end) { end -= 1 }
+    end
+}
+
+/// Apply the configuration: per-urgency settings, then every matching rule in order, then the text formats.
+pub fn Incoming.present(move n: Incoming, config: Config) -> Notification needs { std.sys.Fs } {
+    let m = config.modifiers_for(n)
+    let urgency = m.urgency ?? n.urgency
+    let category = or_else(m.set_category.clone(), n.category.clone())
+    let app_icon = m.new_icon.clone() ?? n.app_icon.clone()
+    let timeout = timeout_of(n, m, urgency)
+    let fields = Fields {
+        app_name: n.app_name.clone(),
+        summary: n.summary.clone(),
+        body: n.body.clone(),
+        icon: app_icon.clone(),
+        progress: n.progress,
+    }
+    let title_format = m.title_format.clone() ?? config.title_format.clone()
+    let body_format = m.body_format.clone() ?? config.body_format.clone()
+    let body = parse_markup(expand_markup(body_format, fields))
+
+    let image = n.pixels.clone()
+    let icons = config.icon_themes
+    if image is .None { image = resolve_image(n.image_path.clone() ?? "", icons) }
+    if image is .None { image = resolve_image(app_icon, icons) }
+    if image is .None { image = n.legacy_icon.clone() }
+    if image is .None { image = resolve_image(m.default_icon.clone() ?? "", icons) }
+    if image is .None {
+        for i in 0..body.images.len() {
+            image = resolve_image(body.images[i].source, icons)
+            if image is .None { continue }
+            let alt = body.images[i].alt
+            body.remove(alt)
+            body.trim()
+            break
+        }
+    }
+
+    let tag = or_else(m.set_stack_tag.clone(), n.stack_tag.clone())
+    Notification {
+        id: n.id,
+        app_name: n.app_name.clone(),
+        icon: app_icon,
+        urgency,
+        kind: or_else(or_else(m.kind, n.kind_hint), Kind.infer(category, urgency)),
+        category,
+        desktop_entry: n.desktop_entry.clone(),
+        summary: to_plain(expand_plain(title_format, fields)),
+        body,
+        actions: n.actions.clone(),
+        default_action: n.default_action,
+        image,
+        progress: n.progress,
+        stack_tag: if tag is .Some(name) {
+            .Some(StackTag { app_name: n.app_name.clone(), tag: name.clone() })
+        } else {
+            .None
+        },
+        timeout,
+        colors: m.colors,
+        transient: m.set_transient ?? n.transient,
+        skip_display: m.skip_display ?? false,
+        history_ignore: m.history_ignore ?? false,
+        override_pause_level: m.override_pause_level ?? 0,
+        fullscreen: m.fullscreen ?? .Show,
+        script: m.script.clone(),
+        received: n.received,
+    }
+}
+
+/// Convert RGB or RGBA rows, possibly padded to `rowstride`, into tightly packed BGRA.
+priv fn decode_pixels(raw: RawImage) -> Option<Image> {
+    if raw.width < 1 || raw.width > MAX_IMAGE_SIDE || raw.height < 1 || raw.height > MAX_IMAGE_SIDE { return .None }
+    if raw.bits_per_sample != 8 || raw.channels < 3 || raw.channels > 4 { return .None }
+    if raw.rowstride < raw.width * raw.channels { return .None }
+    let width = raw.width.to_u64()
+    let height = raw.height.to_u64()
+    let rowstride = raw.rowstride.to_u64()
+    let channels = raw.channels.to_u64()
+    if raw.data.len() < (height - 1) * rowstride + width * channels { return .None }
+    let bgra: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * rowstride + x * channels
+            bgra.push(raw.data[at + 2])
+            bgra.push(raw.data[at + 1])
+            bgra.push(raw.data[at])
+            bgra.push(if channels == 4 { raw.data[at + 3] } else { 255 })
+        }
+    }
+    .Some(Image.Pixels { width, height, bgra })
+}
+
+/// Turn a file path, a `file://` URI or an icon's name into an image file.
+priv fn resolve_image(source: str, icons: IconThemes) -> Option<Image> needs { std.sys.Fs } {
+    let path = if source.starts_with("file://") {
+        percent_decode(source[7..])
+    } else if source.starts_with("/") {
+        source.clone()
+    } else {
+        icons.find(source) ?? return .None
+    }
+    let found = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if found.kind == .File { .Some(Image.File { path }) } else { .None }
+}
+
+pub fn percent_decode(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() {
+            let high = std.enc.HEX_VALUES[bytes[i + 1].to_u64()]
+            let low = std.enc.HEX_VALUES[bytes[i + 2].to_u64()]
+            if high < 16 && low < 16 {
+                out.push_byte(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Remove Unicode bidirectional formatting characters, which some fonts draw as boxes.
+priv fn strip_bidi_controls(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        let control = c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+        if !control { out.push_scalar(c) }
+    }
+    out
+}

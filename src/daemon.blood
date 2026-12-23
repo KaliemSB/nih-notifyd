@@ -1,0 +1,519 @@
+namespace nih.notifyd
+
+pub extern service Waiting {
+    fn poll(mut fds: std.os.PollBatch, count: std.ffi.CNfds, timeout: Option<std.os.Timespec>, mask: u64) -> i32 = "ppoll";
+}
+
+/// What is shown, what is waiting, what is remembered, and whether notifications are held back.
+pub struct Daemon {
+    config: Config
+    config_path: str
+    bus: Bus
+    screen: Screen
+    fonts: Fonts
+    /// The font family `fonts` was opened with.
+    family: Option<str>
+    /// What the open window's toasts are drawn with, whatever was configured since.
+    theme: Theme
+    toaster: Toaster
+    /// Without a canvas while no toast is shown.
+    painter: Painter
+    next_frame: u64
+    /// Time between two frames of an animation, in nanoseconds.
+    period: u64
+    /// Something was laid out or drawn since the last [[Daemon.rest]].
+    worked: bool
+    /// Notifications on screen, oldest first.
+    displayed: Vec<Notification>
+    /// Held back while paused or behind a fullscreen window, oldest first.
+    waiting: Vec<Notification>
+    /// Closed notifications, oldest first.
+    history: Vec<Notification>
+    /// A notification is shown while its own `override_pause_level` is at least this.
+    pause_level: u32
+    /// Whether the focused window is fullscreen.
+    fullscreen: bool
+    /// Sample notifications still to show, last first.
+    samples: Vec<Incoming>
+    next_sample: u64
+}
+
+/// Everything the daemon uses of the system.
+pub bundle System = {
+    FontLibraries, Dbus, Xcb, Waiting, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+    std.sys.Signals, std.sys.Stdio,
+}
+
+/// Start serving: the X screen, the fonts, then the service's name.
+pub fn Daemon.start(move config: Config, config_path: str, demo: bool) -> Daemon
+    needs { System, std.Unsafe }
+    fails { Mistake }
+{
+    let .Some(screen) = Screen.open() else { fail Mistake { msg: "no display to show notifications on" } }
+    if !screen.has_compositor() {
+        std.sys.Stdio.eprintln(
+            "nih-notifyd: no compositor found. Start one (for example picom); without it the transparent parts of the toasts are drawn black.",
+        )
+    }
+    let .Some(fonts) = Fonts.open(config.font) else { fail Mistake { msg: "no font to draw text with" } }
+    let bus = if demo { Bus.demo() } else { Bus.serve() catch {
+        Mistake { msg } => fail Mistake { msg: "cannot serve notifications on the session bus: $msg" },
+    } }
+    screen.watch_focus()
+    let fullscreen = screen.is_fullscreen()
+    let corner = config.corner
+    let family = config.font.clone()
+    let theme = config.theme
+    config.icon_themes = IconThemes.system()
+    let shown = if demo { samples() } else { [] }
+    shown.reverse()
+    use_huge_pages(false)
+    Daemon {
+        config,
+        config_path: config_path.clone(),
+        bus,
+        screen,
+        fonts,
+        family,
+        theme,
+        toaster: Toaster.new(corner, 1.0),
+        painter: Painter.closed(),
+        next_frame: 0,
+        period: refresh_period(0, 0, 0),
+        worked: true,
+        displayed: [],
+        waiting: [],
+        history: [],
+        pause_level: 0,
+        fullscreen,
+        samples: shown,
+        next_sample: 0,
+    }
+}
+
+/// Serve until the bus or the X server goes away; the answer says which.
+pub fn Daemon.run(mut daemon: Daemon, signals: std.sys.SignalWatcher) -> str needs { System, std.Unsafe } {
+    while true {
+        while (std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }) is .Some(signal) {
+            daemon.signaled(signal)
+            daemon.report()
+        }
+        daemon.show_sample()
+        daemon.bus.exchange()
+        while daemon.bus.next() is .Some(request) {
+            daemon.requested(request)
+            daemon.report()
+        }
+        while daemon.screen.next_event() is .Some(event) {
+            daemon.happened(event)
+            daemon.report()
+        }
+        if daemon.bus.is_lost() { return "the session bus closed the connection" }
+        if daemon.screen.is_lost() { return "the X server closed the connection" }
+        let now = std.sys.Clock.now()
+        if daemon.toaster.is_due(now) {
+            let away = daemon.user_away()
+            daemon.toaster.expire(away, now)
+        }
+        daemon.report()
+        if daemon.toaster.needs_frame() && now >= daemon.next_frame { daemon.frame(now) }
+        daemon.bus.flush()
+        daemon.screen.flush()
+        if daemon.screen.next_event() is .Some(event) {
+            daemon.happened(event)
+            continue
+        }
+        if daemon.bus.has_more() { continue }
+        if daemon.worked && !daemon.toaster.needs_frame() { daemon.rest() }
+        daemon.wait(signals)
+    }
+    ""
+}
+
+/// Give back what only laying out and drawing need, now that nothing moves.
+priv fn Daemon.rest(mut daemon: Daemon) needs { FontLibraries } {
+    daemon.fonts.rest()
+    daemon.painter.rest()
+    let _ = Heap.trim(0)
+    daemon.worked = false
+}
+
+/// Sleep until the bus or the X server has something, a signal comes, or something is due.
+priv fn Daemon.wait(daemon: Daemon, signals: std.sys.SignalWatcher) needs { Dbus, Xcb, Waiting, std.sys.Clock, std.sys.Signals } {
+    let until = daemon.toaster.next_deadline()
+    if daemon.toaster.needs_frame() { until = .Some(std.num.min(until ?? daemon.next_frame, daemon.next_frame)) }
+    if daemon.samples.len() > 0 { until = .Some(std.num.min(until ?? daemon.next_sample, daemon.next_sample)) }
+    let timeout: Option<std.os.Timespec> = .None
+    if until is .Some(due) {
+        let left = due.saturating_sub(std.sys.Clock.now())
+        timeout = .Some(std.os.Timespec { sec: (left / 1000000000).to_i64(), nsec: (left % 1000000000).to_i64() })
+    }
+    let batch = std.os.poll_batch(daemon.bus.descriptor, std.os.POLLIN)
+    batch.items[1] = std.os.PollFd { fd: daemon.screen.descriptor(), events: std.os.POLLIN, revents: 0 }
+    let signaled: i32 = if std.sys.Signals.poll_fd(signals) is .Some(descriptor) { descriptor.raw_fd() } else { -1 }
+    batch.items[2] = std.os.PollFd { fd: signaled, events: std.os.POLLIN, revents: 0 }
+    let _ = Waiting.poll(mut batch, std.ffi.CNfds.from_u64(3), timeout, 0)
+}
+
+/// When to draw after a frame that was planned for `planned` and drawn at `now`: in step with the frames before it, unless it came a whole period late.
+pub fn frame_after(planned: u64, now: u64, period: u64) -> u64 {
+    if now < planned + period { planned + period } else { now + period }
+}
+
+priv fn Daemon.signaled(mut daemon: Daemon, signal: std.sys.Signal) needs { System, std.Unsafe } {
+    let control: Control = match signal {
+        .Usr1 => .SetPauseLevel { level: PAUSED },
+        .Usr2 => .SetPauseLevel { level: 0 },
+        _ => .Reload,
+    }
+    let _ = daemon.control(control)
+}
+
+/// Show the next sample notification once its time has come.
+priv fn Daemon.show_sample(mut daemon: Daemon) needs { System, std.Unsafe } {
+    let now = std.sys.Clock.now()
+    if daemon.samples.len() == 0 || now < daemon.next_sample { return }
+    let n = daemon.samples.pop() catch { std.NotFound { .. } => return }
+    daemon.next_sample = now + SAMPLE_PAUSE
+    daemon.notify(n)
+    daemon.report()
+}
+
+priv fn Daemon.requested(mut daemon: Daemon, incoming: BusRequest) needs { System, std.Unsafe } {
+    match incoming {
+        .Notify { id, request } => {
+            let received = std.sys.Clock.wall().ns
+            daemon.notify(Incoming.from_request(id, request, received))
+        }
+        .Close { id } => daemon.close(id),
+        .Control { control } => {
+            let answer = daemon.control(control)
+            daemon.bus.answered(answer)
+        }
+    }
+}
+
+priv fn Daemon.control(mut daemon: Daemon, control: Control) -> Answer needs { System, std.Unsafe } {
+    let now = std.sys.Clock.now()
+    match control {
+        .CloseLast => {
+            if daemon.toaster.front() is .Some(id) { daemon.toaster.dismiss(id, .Some(.Dismissed), now) }
+        }
+        .CloseAll => {
+            for id in daemon.toaster.open_ids() { daemon.toaster.dismiss(id, .Some(.Dismissed), now) }
+        }
+        .Action { id, key } => {
+            let target: Option<u32> = if id == 0 { daemon.toaster.front() } else { .Some(id) }
+            if target is .Some(shown) { daemon.toaster.invoke(shown, key, now) }
+        }
+        .HistoryPop { id } => daemon.show_again(id),
+        .HistoryRemove { id } => {
+            if daemon.past(id) is .Some(i) {
+                let _ = daemon.history.remove(i) catch { std.NotFound { .. } => return .Done }
+                daemon.bus.history_removed(id)
+            }
+        }
+        .HistoryClear => {
+            daemon.history = []
+            daemon.bus.history_cleared()
+        }
+        .HistoryList => {
+            let entries: Vec<HistoryEntry> = []
+            for n in daemon.history { entries.push(n.entry()) }
+            entries.reverse()
+            return .History { entries }
+        }
+        .SetPauseLevel { level } => {
+            daemon.pause_level = std.num.min(level, PAUSED)
+            daemon.rebalance()
+        }
+        .RuleEnable { name, enabled } => {
+            let .Some(now_enabled) = daemon.config.set_rule_enabled(name, enabled) else {
+                return .Failed { why: "there is no rule named ${quoted(name)}" }
+            }
+            return .RuleSet { enabled: now_enabled }
+        }
+        .RuleList => {
+            let rules: Vec<RuleState> = []
+            for rule in daemon.config.rules { rules.push(RuleState { name: rule.name.clone(), enabled: rule.enabled }) }
+            return .Rules { rules }
+        }
+        .Reload => {
+            daemon.config = Config.load(daemon.config_path) catch {
+                Mistake { msg } => {
+                    std.sys.Stdio.eprintln("nih-notifyd: configuration not reloaded: $msg")
+                    return .Failed { why: msg }
+                }
+            }
+            daemon.config.icon_themes = IconThemes.system()
+            daemon.trim_history()
+            daemon.bus.config_reloaded()
+        }
+    }
+    .Done
+}
+
+priv fn Daemon.past(daemon: Daemon, id: u32) -> Option<u64> {
+    for i in 0..daemon.history.len() {
+        if daemon.history[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Show a notification from history again: the given one, or the most recent when `id` is 0.
+priv fn Daemon.show_again(mut daemon: Daemon, id: u32) needs { System, std.Unsafe } {
+    if id == 0 && daemon.history.len() == 0 { return }
+    let i = if id == 0 { daemon.history.len() - 1 } else { daemon.past(id) ?? return }
+    let n = daemon.history.remove(i) catch { std.NotFound { .. } => return }
+    if daemon.config.sticky_history { n.timeout = .Never }
+    daemon.show(n)
+}
+
+priv fn Daemon.happened(mut daemon: Daemon, event: ScreenEvent) needs { System, std.Unsafe } {
+    let s = daemon.screen.scale
+    let now = std.sys.Clock.now()
+    match event {
+        .Exposed { area } => {
+            if daemon.painter.is_open() { daemon.screen.present(daemon.painter.canvas, area.top, area.bottom) }
+        }
+        .Moved { x, y } => daemon.toaster.pointer_moved(x.to_f64() / s, y.to_f64() / s, now),
+        .Pressed { x, y, button } => {
+            if button == 1 { daemon.toaster.pointer_pressed(x.to_f64() / s, y.to_f64() / s, now) }
+        }
+        .Released { x, y, button } => {
+            if button == 1 { daemon.toaster.pointer_released(x.to_f64() / s, y.to_f64() / s, now) }
+        }
+        .Left => daemon.toaster.pointer_left(now),
+        .PropertyChanged { window, name } => {
+            let focus_moved = window == daemon.screen.root && name == daemon.screen.active_window
+            let state_changed = window == daemon.screen.focused && name == daemon.screen.window_state
+            if focus_moved || state_changed {
+                let fullscreen = daemon.screen.is_fullscreen()
+                if fullscreen != daemon.fullscreen {
+                    daemon.fullscreen = fullscreen
+                    daemon.rebalance()
+                }
+            }
+        }
+        .Other => {}
+    }
+}
+
+/// Whether the user has been away from mouse and keyboard for the idle threshold.
+priv fn Daemon.user_away(daemon: Daemon) -> bool needs { Xcb, Heap, std.Unsafe } {
+    let .After(threshold) = daemon.config.idle_threshold else { return false }
+    let idle = daemon.screen.idle_time() ?? return false
+    idle * 1000000 >= threshold
+}
+
+priv fn Daemon.notify(mut daemon: Daemon, move incoming: Incoming) needs { System, std.Unsafe } {
+    daemon.worked = true
+    let n = incoming.present(daemon.config)
+    if n.image is .Some(image) {
+        n.image = .Some(image.reduced(round_pixel(IMAGE_SIZE * daemon.screen.scale).to_u64()))
+        let _ = Heap.trim(0)
+    }
+    if n.script is .Some(script) && (daemon.config.always_run_script || !n.skip_display) {
+        run_script(script, n)
+    }
+    n.shorten()
+    if n.skip_display {
+        daemon.remember(n)
+        return
+    }
+    if daemon.gate().may_appear(n) {
+        daemon.show(n)
+        return
+    }
+    for i in 0..daemon.waiting.len() {
+        if n.replaces(daemon.waiting[i]) {
+            daemon.waiting[i] = n
+            return
+        }
+    }
+    daemon.waiting.push(n)
+}
+
+/// Put a notification on screen, opening the window for the first.
+priv fn Daemon.show(mut daemon: Daemon, move n: Notification) needs { System, std.Unsafe } {
+    if !daemon.painter.is_open() { daemon.open_window() }
+    let content = Content.new(n, daemon.theme, daemon.screen.scale, mut daemon.fonts)
+    daemon.toaster.add(n, content, std.sys.Clock.now())
+    daemon.next_frame = 0
+    for i in 0..daemon.displayed.len() {
+        if n.replaces(daemon.displayed[i]) {
+            daemon.displayed[i] = n
+            return
+        }
+    }
+    daemon.displayed.push(n)
+}
+
+/// Open the toast window in its corner, so that the stack ends up its margin away from the screen's edges or the bars along them.
+priv fn Daemon.open_window(mut daemon: Daemon) needs { System, std.Unsafe } {
+    if daemon.family != daemon.config.font || daemon.fonts.is_outdated() {
+        daemon.family = daemon.config.font.clone()
+        daemon.fonts.choose(daemon.family.clone())
+    }
+    daemon.theme = daemon.config.theme
+    let corner = daemon.config.corner
+    let s = daemon.screen.scale
+    let width = round_pixel(WINDOW_WIDTH * s)
+    let height = round_pixel(WINDOW_HEIGHT * s)
+    let bars = daemon.screen.bars()
+    let margin = daemon.config.margin
+    let x = if corner.is_left() {
+        bars.left + (margin.left - EDGE_MARGIN) * s
+    } else {
+        (daemon.screen.width - width).to_f64() - bars.right - (margin.right - EDGE_MARGIN) * s
+    }
+    let y = if corner.is_bottom() {
+        (daemon.screen.height - height).to_f64() - bars.bottom - (margin.bottom - EDGE_MARGIN) * s
+    } else {
+        bars.top + (margin.top - EDGE_MARGIN) * s
+    }
+    daemon.toaster = Toaster.new(corner, s)
+    daemon.painter = Painter.new(width, height, s)
+    daemon.next_frame = 0
+    daemon.period = daemon.screen.period_at(round_pixel(x) + width / 2, round_pixel(y) + height / 2)
+    daemon.screen.show_window(round_pixel(x), round_pixel(y), width, height)
+}
+
+/// Draw what changed and put it on screen. After the last toast has left, close the window and give back its memory.
+priv fn Daemon.frame(mut daemon: Daemon, now: u64) needs { System, std.Unsafe } {
+    daemon.painter.drew = false
+    let area = daemon.toaster.draw(mut daemon.painter, mut daemon.fonts, now)
+    if daemon.painter.drew { daemon.worked = true }
+    if daemon.toaster.is_empty() {
+        daemon.screen.close_window()
+        daemon.painter = Painter.closed()
+        daemon.fonts.close_faces()
+        daemon.worked = true
+        return
+    }
+    let stack = daemon.toaster.stack_area()
+    let s = daemon.screen.scale
+    daemon.screen.set_input(pixel_box(stack.x * s, stack.y * s, stack.w * s, stack.h * s))
+    if daemon.toaster.on_control() is .Some(hand) { daemon.screen.point(hand) }
+    daemon.screen.present(daemon.painter.canvas, area.top, area.bottom)
+    daemon.next_frame = frame_after(daemon.next_frame, now, daemon.period)
+    if daemon.worked && !daemon.painter.drew { daemon.rest() }
+}
+
+priv fn Daemon.close(mut daemon: Daemon, id: u32) needs { Dbus, std.sys.Clock, std.sys.Stdio } {
+    for shown in daemon.displayed {
+        if shown.id != id { continue }
+        daemon.toaster.dismiss(id, .Some(.Closed), std.sys.Clock.now())
+        return
+    }
+    for i in 0..daemon.waiting.len() {
+        if daemon.waiting[i].id != id { continue }
+        let n = daemon.waiting.remove(i) catch { std.NotFound { .. } => return }
+        daemon.remember(n)
+        daemon.bus.closed(id, .Closed)
+        return
+    }
+}
+
+/// Tell the senders what happened to their toasts, move those that closed to history, and publish the current figures.
+priv fn Daemon.report(mut daemon: Daemon) needs { Dbus, Heap, std.sys.Process, std.sys.Stdio } {
+    let events = std.mem.replace(mut daemon.toaster.events, [])
+    for event in events {
+        match event {
+            .Closed { id, reason } => {
+                for i in 0..daemon.displayed.len() {
+                    if daemon.displayed[i].id != id { continue }
+                    let n = daemon.displayed.remove(i) catch { std.NotFound { .. } => break }
+                    daemon.remember(n)
+                    break
+                }
+                daemon.bus.closed(id, reason)
+            }
+            .ActionInvoked { id, key } => daemon.bus.action_invoked(id, key),
+            .LinkOpened { url } => open_link(url),
+        }
+        daemon.publish()
+    }
+    daemon.publish()
+}
+
+priv fn Daemon.publish(mut daemon: Daemon) needs { Dbus } {
+    daemon.bus.publish(State {
+        pause_level: daemon.pause_level,
+        displayed: daemon.displayed.len().to_u32(),
+        waiting: daemon.waiting.len().to_u32(),
+        history: daemon.history.len().to_u32(),
+    })
+}
+
+priv fn Daemon.gate(daemon: Daemon) -> Gate { Gate { pause_level: daemon.pause_level, fullscreen: daemon.fullscreen } }
+
+/// After the pause level or fullscreen changed: hide what may no longer show, and show what was held back and now may.
+priv fn Daemon.rebalance(mut daemon: Daemon) needs { System, std.Unsafe } {
+    let gate = daemon.gate()
+    let now = std.sys.Clock.now()
+    let stay: Vec<Notification> = []
+    let held: Vec<Notification> = []
+    for n in daemon.displayed {
+        if gate.may_stay(n) {
+            stay.push(n.clone())
+        } else {
+            daemon.toaster.dismiss(n.id, .None, now)
+            held.push(n.clone())
+        }
+    }
+    daemon.displayed = stay
+    let ready: Vec<Notification> = []
+    for n in daemon.waiting {
+        if gate.may_appear(n) { ready.push(n.clone()) } else { held.push(n.clone()) }
+    }
+    daemon.waiting = held
+    for n in ready { daemon.show(n.clone()) }
+}
+
+/// Keep a notification that is gone from the screen, or never got there.
+priv fn Daemon.remember(mut daemon: Daemon, move n: Notification) {
+    if n.transient || n.history_ignore { return }
+    daemon.history.push(n)
+    daemon.trim_history()
+}
+
+priv fn Daemon.trim_history(mut daemon: Daemon) {
+    while daemon.history.len() > daemon.config.history_length {
+        let _ = daemon.history.remove(0) catch { std.NotFound { .. } => return }
+    }
+}
+
+/// What the control interface says of a closed notification.
+priv fn Notification.entry(n: Notification) -> HistoryEntry {
+    HistoryEntry {
+        id: n.id,
+        app_name: n.app_name.clone(),
+        summary: n.summary.clone(),
+        body: n.body.text.clone(),
+        urgency: n.urgency.name(),
+        received: n.received / 1000000000,
+    }
+}
+
+/// What decides whether notifications are let onto the screen.
+@derive(Copy)
+pub struct Gate {
+    pub pause_level: u32
+    pub fullscreen: bool
+}
+
+/// Whether a notification may be shown now, arriving or coming back.
+pub fn Gate.may_appear(gate: Gate, n: Notification) -> bool {
+    n.override_pause_level >= gate.pause_level && !(gate.fullscreen && n.fullscreen != .Show)
+}
+
+/// Whether a toast already on screen may stay there.
+pub fn Gate.may_stay(gate: Gate, n: Notification) -> bool {
+    n.override_pause_level >= gate.pause_level && !(gate.fullscreen && n.fullscreen == .Pushback)
+}
+
+/// Whether `n` takes the place of `old`: the same id, or the same application and stack tag.
+priv fn Notification.replaces(n: Notification, old: Notification) -> bool {
+    n.id == old.id || (n.stack_tag is .Some(_) && n.stack_tag == old.stack_tag)
+}

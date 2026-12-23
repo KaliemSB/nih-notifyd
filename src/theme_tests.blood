@@ -1,0 +1,96 @@
+namespace nih.notifyd
+
+priv fn sheet(css: str) -> Vec<Layer> { [Layer.Css { css: css.clone(), place: "" }] }
+
+priv fn single(name: str, value: str) -> Vec<Layer> {
+    [Layer.Colors { colors: [NamedColor { name: name.clone(), value: value.clone() }], place: "", shared: false }]
+}
+
+priv fn resolved(dark: bool, layers: Vec<Layer>) -> Theme {
+    resolve_theme(dark, layers) catch {
+        Mistake { msg } => {
+            assert msg == ""
+            Theme.neutral(dark)
+        }
+    }
+}
+
+priv fn refusal(dark: bool, layers: Vec<Layer>) -> str {
+    let _ = resolve_theme(dark, layers) catch { Mistake { msg } => return msg }
+    "accepted"
+}
+
+priv fn color(hex: str) -> Rgba { parse_color(hex) ?? Rgba.default() }
+
+test "built-in themes are shadcn neutral" {
+    let dark = resolved(true, [])
+    assert dark.background == color("oklch(0.145 0 0)")
+    assert dark.popover == color("oklch(0.205 0 0)")
+    assert dark.popover_foreground == color("oklch(0.985 0 0)")
+    assert dark.primary == color("oklch(0.922 0 0)")
+    assert dark.muted == color("oklch(0.269 0 0)")
+    assert dark.muted_foreground == color("oklch(0.708 0 0)")
+    assert dark.destructive == color("#ff6467")
+    assert dark.border == color("oklch(1 0 0 / 10%)")
+    assert dark.input == color("oklch(1 0 0 / 15%)")
+    assert dark.radius == 10.0
+    let light = resolved(false, [])
+    assert light.popover == color("#ffffff")
+    assert light.popover_foreground == color("oklch(0.145 0 0)")
+    assert light.primary == color("oklch(0.205 0 0)")
+    assert light.muted == color("oklch(0.97 0 0)")
+    assert light.muted_foreground == color("oklch(0.556 0 0)")
+    assert light.border == color("oklch(0.922 0 0)")
+}
+
+test "a bare theme file applies in both modes" {
+    let file = "--radius: 0.5rem;\n--popover: 240 21.05% 14.90%; /* base */\n--chart-1: 329 21% 37%;"
+    for dark in [true, false] {
+        let theme = resolved(dark, sheet(file))
+        assert theme.popover == color("#1e1e2e")
+        assert theme.radius == 8.0
+    }
+}
+
+test "root and dark blocks follow the mode" {
+    let file = ":root { --popover: #ffffff; --border: #111111; }\n.dark { --popover: oklch(0.205 0 0); }"
+    let dark = resolved(true, sheet(file))
+    assert dark.popover == color("#171717")
+    assert dark.border == color("#111111")
+    assert resolved(false, sheet(file)).popover == color("#ffffff")
+}
+
+test "other selectors and nested blocks are not a theme" {
+    let file = "@theme inline { --popover: #111; }\n:root { @media print { --popover: #222; } --border: #333 }\n.dark .x { --popover: #444; }"
+    let theme = resolved(true, sheet(file))
+    assert theme.popover == Theme.neutral(true).popover
+    assert theme.border == color("#333")
+}
+
+test "overrides come last" {
+    let layers = sheet("--popover: #000000;")
+    layers.append_move(single("popover", "hsl(0 100% 50%)"))
+    assert resolved(true, layers).popover == color("#ff0000")
+    assert resolved(true, single("primary", "rebeccapurple")).primary == color("#663399")
+}
+
+test "readme examples load" {
+    let bare = "/* theme.css: bare variables apply in both modes */\n--radius: 0.5rem;\n--popover: 240 21% 15%;\n--popover-foreground: 226 64% 88%;\n--primary: 267 84% 81%;"
+    let blocks = ":root { --popover: oklch(1 0 0); --primary: oklch(0.55 0.2 290); }\n.dark { --popover: oklch(0.2 0.02 290); --primary: oklch(0.75 0.15 290); }"
+    for dark in [true, false] {
+        assert refusal(dark, sheet(bare)) == "accepted"
+        let layers = sheet(blocks)
+        layers.append_move(single("popover", "#1e1e2e"))
+        layers.append_move(single("primary", "oklch(0.72 0.19 300)"))
+        layers.append_move(single("radius", "0"))
+        assert resolved(dark, layers).radius == 0.0
+    }
+}
+
+test "theme mistakes say where they are" {
+    assert refusal(true, sheet("\n\n--popover: nonsense;")) == "line 3: \"nonsense\" is not a CSS color"
+    assert refusal(true, sheet("/* a\n b */\n--popover:\n nonsense;")) == "line 3: \"nonsense\" is not a CSS color"
+    assert refusal(true, sheet("--radius: big;")) == "line 1: \"big\" is not a length like 0.625rem or 10px"
+    assert refusal(true, single("popover-bg", "#000")).starts_with("popover-bg: not a variable")
+    assert refusal(true, sheet("--font-sans: Geist, sans-serif;")) == "accepted"
+}

@@ -1,0 +1,39 @@
+namespace nih.notifyctl
+
+priv fn level_text(text: str) -> str {
+    let level = level_of(text) catch { Failure { msg } => return msg.clone() }
+    "$level"
+}
+
+test "an age is in the largest unit that fits" {
+    assert age(-5) == "0s ago"
+    assert age(59) == "59s ago"
+    assert age(60) == "1m ago"
+    assert age(3599) == "59m ago"
+    assert age(3600) == "1h ago"
+    assert age(86399) == "23h ago"
+    assert age(200000) == "2d ago"
+}
+
+test "a pause level is from 0 to 100" {
+    assert level_text("0") == "0"
+    assert level_text("100") == "100"
+    for wrong in ["101", "-1", "many", ""] { assert level_text(wrong).starts_with("expected a level from 0 to 100, not ") }
+}
+
+test "every command in the help takes some number of arguments" {
+    for command in ["close", "close-all", "action", "history", "history-pop", "history-rm", "history-clear", "set-paused", "is-paused", "pause-level", "count", "rules", "rule", "reload"] {
+        assert USAGE.contains(command)
+        let (least, most) = arguments_of(command)
+        assert least <= most
+    }
+    let (least, most) = arguments_of("cloze")
+    assert least > most
+}
+
+test "a failed call is explained" {
+    assert explained("org.freedesktop.DBus.Error.ServiceUnknown", "x") == "no notification daemon is running"
+    assert explained("org.freedesktop.DBus.Error.UnknownMethod", "x") == "the notification daemon running is not nih-notifyd"
+    assert explained("org.freedesktop.DBus.Error.Failed", "nothing to close") == "nothing to close"
+    assert explained("org.example.Odd", "") == "org.example.Odd"
+}
