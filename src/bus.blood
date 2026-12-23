@@ -64,7 +64,7 @@ priv const METHOD_CALL: i32 = 1
 priv const PATH: str = "/org/freedesktop/Notifications"
 pub const OBJECT: std.ffi.CStr = c"/org/freedesktop/Notifications"
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
 
 /// Why a notification went away, as `NotificationClosed` reports it.
 @derive(Copy, Eq, std.Show)
